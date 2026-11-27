@@ -129,7 +129,13 @@ Also powers the **`/lince-configure` skill** — a natural-language interface th
 
 ### [sandbox/](sandbox/)
 
-Bubblewrap-based sandbox for running AI coding agents safely. Restricts filesystem access, blocks git push, isolates environment variables, and hides host processes — with near-zero overhead. Supports any agent via `--agent` flag (`agent-sandbox run -a codex`, `-a gemini`, etc.). Used by the dashboard to spawn every agent.
+Bubblewrap-based sandbox for running AI coding agents safely. Restricts filesystem access, blocks git push, isolates environment variables, and hides host processes — with near-zero overhead. Supports any agent via `--agent` flag (`agent-sandbox run -a codex`, `-a gemini`, etc.). Used by the dashboard for managed bwrap launches.
+
+On Linux, [opt-in mount-point masking](sandbox/README.md#opt-in-mount-point-masking-linux-bwrap)
+applies to those dashboard launches and direct `agent-sandbox run`/`learn`.
+The policy is read on each start; restart existing agents to pick up changes.
+The runner pane shows the mask plan, and the dashboard shows refusals for
+incompatible routes.
 
 Documentation: [CLI Reference](https://lince.sh/documentation/#/sandbox/cli-reference) | [Configuration](https://lince.sh/documentation/#/sandbox/config-reference) | [Security Model](https://lince.sh/documentation/#/sandbox/security-model)
 

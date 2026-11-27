@@ -72,7 +72,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Global-only mount-point directories to mask for direct agent-sandbox run/learn bwrap launches when no global Config v2 file exists; [] or absent retains the previous filesystem view. Runtime rejects project-local definitions and invalid paths; JSON Schema validates types only.",
+          "description": "Global-only mount-point directories for managed dashboard and direct agent-sandbox run/learn Linux bwrap launches when no global Config v2 file exists. A nonempty list refuses incompatible routes; [] or absent leaves masking off. Read at each start; restart running agents to apply changes. Runtime rejects local definitions and invalid paths; JSON Schema validates types only.",
           "default": []
         },
         "default_provider": {
