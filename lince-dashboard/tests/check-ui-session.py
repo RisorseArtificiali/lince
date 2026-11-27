@@ -34,6 +34,10 @@ def check(zellij, wasm, preset, messaging=False, conversations_only=False):
         raise SystemExit(f'Zellij >= 0.45.1 required; found {version} at {zellij}')
     with tempfile.TemporaryDirectory(prefix="lince-ui-test-", ignore_cleanup_errors=True) as directory:
         work = Path(directory)
+        guard_dir = work / ".local/share/lince/dashboard-launch-v1"
+        guard_dir.mkdir(parents=True)
+        shutil.copy2(ROOT / "lince-dashboard-guard", guard_dir)
+        shutil.copy2(ROOT.parent / "sandbox/mount_masking.py", guard_dir)
         layout_name = "dashboard-statusline" if preset == "minimal" else "dashboard-tiled"
         text = LAUNCHER["presentation_layout"](
             LAUNCHER["sidebar_layout"]((ROOT / "layouts" / f"{layout_name}.kdl").read_text(), 15), preset, True, True)

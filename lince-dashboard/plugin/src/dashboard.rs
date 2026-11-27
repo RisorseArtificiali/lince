@@ -226,6 +226,13 @@ fn render_centered_box(lines: &[String], rows: usize, cols: usize, box_width: us
 
 // ── Main dashboard ─────────────────────────────────────────────────
 
+#[derive(Default)]
+pub struct Footer<'a> {
+    pub primary: Option<&'a str>,
+    pub additional_notices: [Option<&'a str>; 3],
+    pub launch_notice: bool,
+}
+
 /// Render the full dashboard to stdout.
 pub fn render_dashboard(
     agents: &[AgentInfo],
@@ -234,7 +241,7 @@ pub fn render_dashboard(
     detail: Option<&str>,
     rows: usize,
     cols: usize,
-    status_message: Option<&str>,
+    footer: Footer<'_>,
     name_prompt: Option<&NamePromptState>,
     relay_phase: Option<&RelayPhase>,
     agent_types: &HashMap<String, AgentTypeConfig>,
@@ -245,8 +252,12 @@ pub fn render_dashboard(
     if rows == 0 || cols == 0 {
         return;
     }
+    let Footer { primary: status_message, additional_notices, launch_notice } = footer;
+    let secondary = additional_notices[0];
 
-    if compact || detail.is_some() {
+    // A full table with a swimlane and an agent needs three table rows,
+    // plus the full layout's header, separators and two footer rows.
+    if compact || detail.is_some() || (launch_notice && !agents.is_empty() && rows < 8) {
         render_compact(agents, selected, focused, detail, rows, cols, status_message,
             name_prompt, relay_phase, agent_types, info_scroll);
         return;
@@ -271,7 +282,7 @@ pub fn render_dashboard(
                 print_status_pad_line(cols);
             } else {
                 let rp = matches!(relay_phase, Some(RelayPhase::DeliveryPending { .. }));
-                render_status_bar(cols, status_message, agents, focused, detail, rp);
+                render_status_bar(cols, status_message, secondary, agents, focused, detail, rp);
             }
         } else if status_lines == 1 {
             if let Some(prompt) = name_prompt {
@@ -293,9 +304,21 @@ pub fn render_dashboard(
 
     println!(); // separator
 
+    // The full Agents view can show a long launch reason (including its path)
+    // across several rows. The compact view deliberately shows only a hint.
+    let mut notice_lines = Vec::new();
+    if launch_notice && name_prompt.is_none() && relay_phase.is_none() {
+        let min_table_rows = if agents.is_empty() { 1 } else { 3 };
+        let limit = rows - 3 - min_table_rows; // header and two separators
+        let messages: Vec<_> = [status_message].into_iter().chain(additional_notices).flatten().take(limit).collect();
+        for (index, message) in messages.iter().enumerate() {
+            // Keep at least one line for each remaining visible notice.
+            let available = limit - notice_lines.len() - (messages.len() - index - 1);
+            notice_lines.extend(wrap_cells(message, cols.saturating_sub(2)).into_iter().take(available));
+        }
+    }
     let detail_panel_rows = if detail.is_some() { 10 } else { 0 };
-    let available = rows.saturating_sub(5); // header + 2 seps + 2-line statusbar
-    let table_rows = available.saturating_sub(detail_panel_rows);
+    let table_rows = (rows - 3 - notice_lines.len().max(2)).saturating_sub(detail_panel_rows);
 
     if agents.is_empty() {
         render_empty_state(table_rows, cols);
@@ -316,9 +339,15 @@ pub fn render_dashboard(
     } else if let Some(RelayPhase::MessagePrompt { input }) = relay_phase {
         render_relay_message_prompt(input, cols);
         print_status_pad_line(cols);
+    } else if notice_lines.len() >= 2 {
+        for line in &notice_lines {
+            let cells: usize = line.chars().map(|c| c.width().unwrap_or(0)).sum();
+            let pad = cols.saturating_sub(cells + 1);
+            println!("{RESET} {line}{:pad$}{RESET}", "");
+        }
     } else {
         let rp = matches!(relay_phase, Some(RelayPhase::DeliveryPending { .. }));
-        render_status_bar(cols, status_message, agents, focused, detail, rp);
+        render_status_bar(cols, status_message, secondary, agents, focused, detail, rp);
     }
 }
 
@@ -430,17 +459,9 @@ fn render_agent_table(
     let selected_vrow = virtual_rows.iter().position(|v| *v == Some(selected)).unwrap_or(0);
 
     // Compute scroll offset in virtual row space
-    let scroll_offset = if selected_vrow >= data_rows {
-        // Try to keep the selected row visible, but also show its swimlane header if possible
-        let mut offset = selected_vrow - data_rows + 1;
-        // If the row just above offset is a header for the selected agent's swimlane, include it
-        if offset > 0 && virtual_rows.get(offset.saturating_sub(1)) == Some(&None) {
-            offset -= 1;
-        }
-        offset
-    } else {
-        0
-    };
+    // A preceding swimlane header is useful only if the selected row fits
+    // below it. Scrolling back farther can hide the selection entirely.
+    let scroll_offset = (selected_vrow + 1).saturating_sub(data_rows);
 
     let mut rendered_rows = 0;
     let mut vrow = scroll_offset;
@@ -880,11 +901,12 @@ fn print_two_column_status_line(left: &[KeyHint], right: &[KeyHint], cols: usize
 }
 
 /// Context-sensitive status bar (always rendered as 2 lines for legibility on
-/// narrow windows). Hints are split into two roughly equal halves; an
-/// optional status message is prefixed to the first line.
+/// narrow windows). Keep the primary hints and give status feedback its own
+/// line so it remains visible with no agents or a focused pane.
 fn render_status_bar(
     cols: usize,
     status_message: Option<&str>,
+    secondary: Option<&str>,
     agents: &[AgentInfo],
     focused: Option<&str>,
     detail: Option<&str>,
@@ -896,26 +918,40 @@ fn render_status_bar(
         print_status_line(&text, &hints, cols);
         return;
     }
+    if let (Some(current), Some(earlier)) = (status_message, secondary) {
+        for message in [current, earlier] {
+            print_status_line(&clip_cells(message, cols.saturating_sub(2)), &[], cols);
+        }
+        return;
+    }
 
     let is_empty = agents.is_empty();
     let is_focused = focused.is_some();
     let is_detail = detail.is_some();
+    let status_line = |fallback: &[KeyHint], right: &[KeyHint]| {
+        if let Some(msg) = status_message {
+            print_status_line(&clip_cells(msg, cols.saturating_sub(2)), &[], cols);
+        } else if right.is_empty() {
+            print_status_line(&format_key_hints(fallback), fallback, cols);
+        } else {
+            print_two_column_status_line(fallback, right, cols);
+        }
+    };
     if is_empty {
         print_two_column_status_line(
             &[("n", "New"), ("N", "New with defaults")],
             &[("Alt+q", "Save and quit")],
             cols,
         );
-        print_two_column_status_line(
+        status_line(
             &[("m", "Messages"), ("?", "Help")],
             &[("Alt+Q", "Quit without saving")],
-            cols,
         );
         return;
     }
     if is_focused {
         print_two_column_status_line(&[("x", "Kill"), ("n", "New")], &[("Alt+q", "Save and quit")], cols);
-        print_two_column_status_line(&[("i", "Info"), ("?", "Help")], &[("Alt+Q", "Quit without saving")], cols);
+        status_line(&[("i", "Info"), ("?", "Help")], &[("Alt+Q", "Quit without saving")]);
         return;
     }
     let mut hints = status_bar_hints(is_empty, is_focused, is_detail);
@@ -924,18 +960,8 @@ fn render_status_bar(
     let mid = hints.len().div_ceil(2);
     let (first_half, second_half) = hints.split_at(mid);
 
-    let line1 = if let Some(msg) = status_message {
-        let key_hints = format!(" {}", format_key_hints(first_half));
-        let hints_visible = strip_ansi_len(&key_hints);
-        let msg_max = cols.saturating_sub(hints_visible + 2);
-        format!("{}{}", truncate(msg, msg_max), key_hints)
-    } else {
-        format_key_hints(first_half)
-    };
-    print_status_line(&line1, first_half, cols);
-
-    let line2 = format_key_hints(second_half);
-    print_status_line(&line2, second_half, cols);
+    print_status_line(&format_key_hints(first_half), first_half, cols);
+    status_line(second_half, &[]);
 }
 
 /// Print command hints on the normal background, falling back to the
@@ -1242,6 +1268,7 @@ pub fn render_help_overlay(rows: usize, cols: usize, modifier: &str) {
         "K/J          Move selected up/down".into(),
         "a            Reset directory/name order".into(),
         "x            Kill selected".into(),
+        "X            Cancel pending launches (Agents)".into(),
         "s            Relay last message".into(),
         "S            Relay N messages".into(),
         format!("{modifier}+q        Save and quit"),
@@ -1330,6 +1357,7 @@ mod tests {
             render_status_bar(
                 100,
                 None,
+                None,
                 &[preview_agent("agent", AgentStatus::Running)],
                 Some("agent"),
                 None,
@@ -1361,9 +1389,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_footer_is_two_columns_without_duplicate_conversations_hint() {
+    fn empty_footer_is_two_columns() {
         let frame = crate::render_output::capture(|| {
-            render_status_bar(100, Some("m: Conversations"), &[], None, None, false)
+            render_status_bar(100, None, None, &[], None, None, false)
         });
         let mut escape = false;
         let plain: String = frame.chars().filter(|c| {
@@ -1385,6 +1413,17 @@ mod tests {
         assert!(!plain.contains("Conversations"));
         assert!(lines[0].find("[Alt+q]").unwrap() >= 50);
         assert!(lines[1].find("[Alt+Q]").unwrap() >= 50);
+    }
+
+    #[test]
+    fn empty_full_footer_shows_retry_feedback_and_keeps_primary_actions() {
+        let message = "Launches pending; retry save-and-quit shortly";
+        let frame = crate::render_output::capture(|| {
+            render_status_bar(100, Some(message), None, &[], None, None, false)
+        });
+        assert_eq!(frame.lines().count(), 2);
+        assert!(frame.lines().next().unwrap().contains("Save and quit"));
+        assert!(frame.lines().last().unwrap().contains(message));
     }
 
     #[test]
@@ -1495,7 +1534,7 @@ mod previews {
             println!("PREVIEW:{name}");
             theme::set(name, None);
             render_dashboard(&agents, 0, Some("lince-1"), None, 14, 76,
-                None, None, None, &crate::config::embedded_agent_types(), &SandboxColors::default(), false, 0);
+                Footer::default(), None, None, &crate::config::embedded_agent_types(), &SandboxColors::default(), false, 0);
             println!("\nENDPREVIEW");
         }
     }
@@ -1631,7 +1670,7 @@ mod compact_tests {
         for dot in [false, true] {
             set_attention_phase(dot);
             let frame = crate::render_output::capture(|| render_dashboard(&agents, 0, None,
-                None, 10, 20, None, None, None, &crate::config::embedded_agent_types(),
+                None, 10, 20, Footer::default(), None, None, &crate::config::embedded_agent_types(),
                 &SandboxColors::default(), true, 0));
             for state in ['I', 'P'] {
                 let (symbol, color) = attention_symbol(state, dot).unwrap();
@@ -1650,7 +1689,7 @@ mod compact_tests {
             agent.sandbox_level = Some(level.into());
             for selected in [0, 1] {
                 let frame = crate::render_output::capture(|| render_dashboard(&[agent.clone()], selected, None,
-                    None, 10, 20, None, None, None, &crate::config::embedded_agent_types(),
+                    None, 10, 20, Footer::default(), None, None, &crate::config::embedded_agent_types(),
                     &SandboxColors::default(), true, 0));
                 let marker = if level == "normal" { ' ' } else { '!' };
                 let focus = if selected == 0 { '>' } else { ' ' };
@@ -1705,6 +1744,23 @@ fn wrap_cells(text: &str, cols: usize) -> Vec<String> {
 #[cfg(test)]
 mod dense_render_tests {
     use super::*;
+
+    #[test]
+    fn wrapped_notice_keeps_the_selected_agent_visible_with_its_swimlane() {
+        let mut first = preview_agent("first-agent", AgentStatus::Stopped);
+        first.project_dir = "/tmp/first-project".into();
+        let mut second = preview_agent("selected-agent", AgentStatus::Unknown);
+        second.project_dir = "/tmp/second-project".into();
+        let message = format!("Restore rejected: {}", "long reason ".repeat(100));
+        let frame = crate::render_output::capture(|| render_dashboard(&[first, second], 1, None,
+            None, 9, 66, Footer { primary: Some(&message), launch_notice: true, ..Footer::default() },
+            None, None, &HashMap::new(), &SandboxColors::default(), false, 0));
+        assert!(frame.contains("Status"));
+        assert!(frame.contains("/tmp/second-project"));
+        assert!(frame.contains("selected-agent"));
+        assert!(frame.contains("Restore rejected"));
+        assert_eq!(frame.lines().count(), 9);
+    }
     fn visible_width(line: &str) -> usize {
         let mut escape = false;
         line.chars().filter(|c| {
@@ -1719,7 +1775,7 @@ mod dense_render_tests {
         for rows in [1, 3, 8] {
             for cols in [1, 2, 18, 25, 40] {
                 let frame = crate::render_output::capture(|| render_dashboard(&agents, 0, None,
-                    None, rows, cols, None, None, None, &HashMap::new(), &SandboxColors::default(), true, 0));
+                    None, rows, cols, Footer::default(), None, None, &HashMap::new(), &SandboxColors::default(), true, 0));
                 assert!(frame.lines().count() <= rows);
                 assert!(frame.lines().all(|line| visible_width(line) <= cols), "{rows}x{cols}: {frame:?}");
             }
@@ -1731,7 +1787,7 @@ mod dense_render_tests {
         let mut agents: Vec<_> = (1..=12).map(|i| preview_agent(&format!("lince-{i}"), AgentStatus::Running)).collect();
         agents[11].project_dir = "/work/other".into();
         let frame = crate::render_output::capture(|| render_dashboard(&agents, 11, None,
-            None, 18, 28, None, None, None, &crate::config::embedded_agent_types(), &SandboxColors::default(), true, 0));
+            None, 18, 28, Footer::default(), None, None, &crate::config::embedded_agent_types(), &SandboxColors::default(), true, 0));
         assert!(frame.contains(&format!("{BOLD}{}┌ lince ", theme::group(0))));
         assert!(frame.contains(&format!("{BOLD}{}┌ other ", theme::group(1))));
         assert!(frame.contains(" 1 CLA"));
@@ -1747,7 +1803,7 @@ mod dense_render_tests {
         let mut agent = preview_agent("lince-1", AgentStatus::Unknown);
         agent.project_dir = format!("/work/{}/tail", "long-directory/".repeat(8));
         let render = |scroll| crate::render_output::capture(|| render_dashboard(&[agent.clone()], 0,
-            None, Some("lince-1"), 8, 25, None, None, None, &HashMap::new(), &SandboxColors::default(), false, scroll));
+            None, Some("lince-1"), 8, 25, Footer::default(), None, None, &HashMap::new(), &SandboxColors::default(), false, scroll));
         assert!(render(0).contains("Name:"));
         assert_ne!(render(0), render(8));
         assert!(render(999).contains("tail"));

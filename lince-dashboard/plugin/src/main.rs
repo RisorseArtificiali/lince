@@ -11,6 +11,7 @@ mod attention;
 mod voice;
 mod render_output;
 mod messaging;
+mod launch;
 
 #[cfg(test)]
 mod messaging_ui_tests {
@@ -74,6 +75,11 @@ const PIPE_KILL_FOCUSED_AGENT: &str = "kill-focused-agent";
 const PIPE_RENAME_FOCUSED_AGENT: &str = "rename-focused-agent";
 const CMD_GET_CWD: &str = "get_cwd";
 const CMD_LOAD_CONFIG: &str = "load_config";
+// Resolve from the same Zellij host context that will open the command. WASI's
+// environment is not the host's; use NUL to separate HOME from cwd.
+fn detect_launch_context() {
+    config::run_typed_command(&["sh", "-c", "printf '%s\\0' \"$HOME\"; pwd"], CMD_GET_CWD);
+}
 
 use crate::types::{
     AgentInfo, AgentStatus, NamePromptState, ProjectDirMode, RelayPhase, RelayState,
@@ -125,6 +131,7 @@ struct State {
     config_mtime: u64,
     agents: Vec<AgentInfo>,
     manual_agent_order: bool,
+    restore_order: Vec<String>,
     selected_index: usize,
     focused_agent: Option<String>,
     show_detail: bool,
@@ -132,6 +139,15 @@ struct State {
     show_help: bool,
     status_message: Option<String>,
     next_agent_id: u32,
+    launches: BTreeMap<String, launch::Attempt>,
+    cancelled_launches_without_pane: BTreeMap<String, Option<u32>>,
+    cancelled_saved_restore: bool,
+    launch_poll_armed: bool,
+    restore_failures: Vec<(bool, String)>,
+    launch_notice_order: u64,
+    interactive_notice_order: u64,
+    rerun_failure: Option<(u64, String)>,
+    launch_rejection: Option<String>,
     wizard: Option<WizardState>,
     name_prompt: Option<NamePromptState>,
     /// When set, the name_prompt acts as a rename prompt for this agent id.
@@ -139,9 +155,11 @@ struct State {
     /// Active relay state machine (None = idle). LINCE-87/88/89 relay feature.
     relay_state: Option<RelayState>,
     launch_dir: Option<String>,
+    host_home: Option<String>,
     /// Buffered saved state awaiting agent type defaults before restore.
     /// Set when load_state completes before load_agent_defaults.
     pending_restore: Option<Vec<SavedAgentInfo>>,
+    loading_saved_state: bool,
     /// Whether agent type defaults have been loaded at least once.
     agent_types_loaded: bool,
     /// Detected sandbox backends (populated async after permissions granted).
@@ -210,6 +228,7 @@ impl Default for State {
             config_mtime: 0,
             agents: Vec::new(),
             manual_agent_order: false,
+            restore_order: Vec::new(),
             selected_index: 0,
             focused_agent: None,
             show_detail: false,
@@ -217,12 +236,23 @@ impl Default for State {
             show_help: false,
             status_message: None,
             next_agent_id: 0,
+            launches: BTreeMap::new(),
+            cancelled_launches_without_pane: BTreeMap::new(),
+            cancelled_saved_restore: false,
+            launch_poll_armed: false,
+            restore_failures: Vec::new(),
+            launch_notice_order: 0,
+            interactive_notice_order: 0,
+            rerun_failure: None,
+            launch_rejection: None,
             wizard: None,
             name_prompt: None,
             rename_target: None,
             relay_state: None,
             launch_dir: None,
+            host_home: None,
             pending_restore: None,
+            loading_saved_state: false,
             agent_types_loaded: false,
             detected_backends: None,
             init_kicked: false,
@@ -316,13 +346,17 @@ impl ZellijPlugin for State {
             EventType::PaneUpdate,
             EventType::ModeUpdate,
             EventType::RunCommandResult,
+            EventType::CommandPaneOpened,
+            EventType::CommandPaneExited,
+            EventType::CommandPaneReRun,
+            EventType::PaneClosed,
             EventType::PermissionRequestResult,
         ]);
         request_permission(UI_PERMISSIONS);
 
         // Eagerly try to init right away — Zellij >= 0.44 auto-grants
         // permissions for local file plugins, so run_command may already work.
-        config::run_typed_command(&["pwd"], CMD_GET_CWD);
+        detect_launch_context();
         sandbox_backend::detect_backend_async();
         // Load the global recents list for the wizard's Project dir picker.
         // Independent of launch_dir — the file lives under ~/.config.
@@ -352,7 +386,7 @@ impl ZellijPlugin for State {
                     .create(true).append(true).open("/tmp/lince-debug.log")
                     .and_then(|mut f| { use std::io::Write; f.write_all(b"PermissionRequestResult: GRANTED\n") });
                 // Now that we have permissions, detect CWD via `pwd`.
-                config::run_typed_command(&["pwd"], CMD_GET_CWD);
+                detect_launch_context();
                 // Detect available sandbox backends (agent-sandbox, nono).
                 sandbox_backend::detect_backend_async();
                 self.init_kicked = true;
@@ -422,7 +456,7 @@ impl ZellijPlugin for State {
                         }
                     }
                 }
-                let mut changed = agent::reconcile_panes(&mut self.agents, &manifest, &self.config.agent_layout, &self.config.agent_types);
+                let mut changed = agent::reconcile_panes(&mut self.agents, &manifest);
                 if let Some(index) = self.pending_focus_agent.as_ref().and_then(|id|
                     self.agents.iter().position(|a| &a.id == id && a.pane_id.is_some())) {
                     self.pending_focus_agent = None;
@@ -446,10 +480,62 @@ impl ZellijPlugin for State {
                 }
                 changed
             }
+            Event::CommandPaneOpened(pane, context) => {
+                let Some(token) = context.get(launch::TOKEN) else { return false };
+                if let Some(id) = self.cancelled_launches_without_pane.get_mut(token) {
+                    *id = Some(pane);
+                    // Opened can precede the screen adding the pane. Close
+                    // it as soon as it appears, without resuming the token.
+                    self.close_late_cancelled_panes();
+                    return false;
+                }
+                if !self.launches.get_mut(token).is_some_and(|a| a.bind(pane)) { return false; }
+                self.advance_launch(token)
+            }
+            Event::CommandPaneExited(pane, code, context) => {
+                let Some(token) = context.get(launch::TOKEN) else { return false };
+                let Some(attempt) = self.launches.get_mut(token) else { return false };
+                if !attempt.bind(pane) { return false; }
+                match attempt.pane_exit(code) {
+                    launch::PaneExit::Recorded => self.advance_launch(token),
+                    launch::PaneExit::Retire { rerun, before_rerun_event } => {
+                        if before_rerun_event {
+                            self.launch_notice_order += 1;
+                            attempt.notice_order = self.launch_notice_order;
+                        }
+                        self.retire_launch(token,
+                            "host launch state unavailable; check receipt permissions and start a new launch", None, rerun)
+                    }
+                }
+            }
+            Event::CommandPaneReRun(pane, context) => {
+                let Some(token) = context.get(launch::TOKEN) else { return false };
+                if !self.begin_launch_rerun(token, pane) { return false; }
+                self.advance_launch(token);
+                true
+            }
+            Event::PaneClosed(PaneId::Terminal(pane)) => {
+                self.cancelled_launches_without_pane.retain(|_, id| *id != Some(pane));
+                let token = self.launches.iter().find(|(_, a)| a.pane == Some(pane)).map(|(t, _)| t.clone());
+                let Some(token) = token else { return false };
+                let attempt = self.launches.get_mut(&token).unwrap();
+                if attempt.deadline.is_none() {
+                    self.launches.remove(&token);
+                } else {
+                    attempt.closed = true;
+                    attempt.exit(None);
+                    self.advance_launch(&token);
+                }
+                false
+            }
             Event::Timer(elapsed) if elapsed < 0.6 => {
                 self.voice.poll_armed = false;
                 if !self.voice.pending { self.voice_request(serde_json::json!({"action": "status"})); }
                 false
+            }
+            Event::Timer(elapsed) if elapsed < 2.0 => {
+                self.launch_poll_armed = false;
+                self.advance_launches()
             }
             Event::Timer(_elapsed) => {
                 self.apply_message_action(self.messages_browser.refresh_visible());
@@ -461,19 +547,19 @@ impl ZellijPlugin for State {
                     self.voice_request(serde_json::json!({"action": "status"}));
                 }
                 self.poll_hidden_panes();
-                let mut needs_render = false;
+                let mut needs_render = self.advance_launches();
 
                 // Fallback: if PermissionRequestResult never fired (Zellij >= 0.44
                 // auto-grants local plugins without emitting the event), retry init.
                 if !self.init_kicked {
                     self.init_kicked = true;
-                    config::run_typed_command(&["pwd"], CMD_GET_CWD);
+                    detect_launch_context();
                     sandbox_backend::detect_backend_async();
                 } else if self.launch_dir.is_none() && !self.cwd_retry_exhausted {
                     // CWD command was sent but no result yet — retry a few times
                     self.cwd_retries += 1;
                     if self.cwd_retries <= 3 {
-                        config::run_typed_command(&["pwd"], CMD_GET_CWD);
+                        detect_launch_context();
                     } else {
                         self.cwd_retry_exhausted = true;
                     }
@@ -507,7 +593,7 @@ impl ZellijPlugin for State {
                 config::poll_status_files_async(&self.config.status_file_dir);
 
                 // Clear transient status messages after timeout
-                if self.status_message.is_some() && self.config_error.is_none() {
+                if self.status_message.is_some() {
                     self.status_message = None;
                     needs_render = true;
                 }
@@ -518,6 +604,7 @@ impl ZellijPlugin for State {
             Event::RunCommandResult(exit_code, stdout, stderr, context) => {
                 let cmd_type = context.get(config::CMD_TYPE_KEY).map(|s| s.as_str());
                 match cmd_type {
+                    Some(launch::READ) => self.receive_launch_result(&context, exit_code, &stdout),
                     Some(messaging::BROWSER_COMMAND) => {
                         let revision = context.get("revision").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                         let operation = context.get("operation").map(String::as_str).unwrap_or("");
@@ -600,24 +687,29 @@ impl ZellijPlugin for State {
                         // Eager initialization and the permission callback can both
                         // return CWD. Restore agents and start voice discovery once.
                         self.voice_request(serde_json::json!({"action": "status"}));
-                        let dir = String::from_utf8_lossy(&stdout).trim().to_string();
-                        if !dir.is_empty() {
+                        if let Some((home, dir)) = std::str::from_utf8(&stdout).ok()
+                            .and_then(|output| output.strip_suffix('\n')?.split_once('\0'))
+                            .filter(|(_, dir)| std::path::Path::new(dir).is_absolute())
+                        {
+                            self.host_home = std::path::Path::new(home).is_absolute().then(|| home.into());
                             // Kick off the single async resolution call (#202):
                             // agent types + providers + sandbox levels all come
                             // from `lince-config resolve --json`.
-                            config::resolve_config_async(Some(&dir));
+                            config::resolve_config_async(Some(dir));
                             // Kick off async load of saved state.
-                            state_file::load_state_async(&dir);
-                            self.launch_dir = Some(dir);
+                            self.loading_saved_state = true;
+                            state_file::load_state_async(dir);
+                            self.launch_dir = Some(dir.into());
                         }
                         true
                     }
                     Some(state_file::CMD_LOAD_STATE) => {
+                        self.loading_saved_state = false;
                         if exit_code == Some(0) && !stdout.is_empty() {
                             match state_file::parse_loaded_state(&stdout) {
                                 Ok(saved) => {
                                     self.manual_agent_order = saved.manual_agent_order;
-                                    self.next_agent_id = saved.next_agent_id;
+                                    self.next_agent_id = self.next_agent_id.max(saved.next_agent_id);
                                     self.session_defaults = saved.session_defaults;
                                     self.pending_view = saved.view;
                                     self.restore_saved_view();
@@ -820,6 +912,7 @@ impl ZellijPlugin for State {
                         }
                         let mut changed = false;
                         for agent in self.agents.iter_mut() {
+                            if self.launches.values().any(|a| a.rerun_row && a.info.id == agent.id) { continue; }
                             if let Some(json) = policy_records.get(agent.id.as_str()) {
                                 if let Ok(p) = serde_json::from_str::<types::EnforcedPolicy>(json) {
                                     if agent.enforced.as_ref() != Some(&p) {
@@ -928,7 +1021,7 @@ impl ZellijPlugin for State {
         if self.dialog_id.is_some() && self.has_dialog() {
             theme::set(&self.config.theme, self.inherited_style);
             dashboard::render_dashboard(&self.agents, self.selected_index,
-                self.focused_agent.as_deref(), None, rows, cols, self.config_error.as_deref(),
+                self.focused_agent.as_deref(), None, rows, cols, self.footer_status(),
                 None, None, &self.config.agent_types, &self.config.sandbox_colors, self.managed_ui || self.config.compact, self.info_scroll);
         } else {
             self.render_controller(rows, cols);
@@ -1179,7 +1272,7 @@ impl State {
     }
 
     /// Apply the default directory/name order unless the user has moved agents.
-    /// Preserve selection; in manual mode new agents stay appended to the list.
+    /// Preserve selection; manual mode uses insertion order (saved ranks for restore).
     fn sort_agents_by_dir(&mut self) {
         if self.manual_agent_order { return; }
         let selected_id = self.agents.get(self.selected_index).map(|a| a.id.clone());
@@ -1428,6 +1521,10 @@ impl State {
                 self.kill_selected_agent(false);
                 true
             }
+            BareKey::Char('X') if !self.show_help && !self.show_detail => {
+                self.cancel_pending_launches();
+                true
+            }
             BareKey::Char('j') | BareKey::Down => {
                 self.selected_index = wrap_next(self.selected_index, self.agents.len());
                 true
@@ -1541,30 +1638,7 @@ impl State {
                                 None,
                             ),
                         };
-                    match agent::spawn_agent_custom(
-                        &self.config,
-                        &mut self.next_agent_id,
-                        &self.agents,
-                        name,
-                        &effective_type,
-                        provider,
-                        project_dir,
-                        self.launch_dir.as_deref(),
-                        sandbox_level,
-                        sandbox_backend,
-                    ) {
-                        Ok(info) => {
-                            self.status_message = Some(format!("Spawned {}", info.name));
-                            self.record_recent_project_dir(&info.project_dir);
-                            self.agents.push(info);
-                            self.hide_all_agent_panes();
-                            self.focus_agent_by_index(self.agents.len() - 1);
-                            self.sort_agents_by_dir();
-                        }
-                        Err(e) => {
-                            self.status_message = Some(e);
-                        }
-                    }
+                    self.spawn_wizard_agent(name, &effective_type, provider, project_dir, sandbox_level, sandbox_backend);
                 }
                 return true;
             }
@@ -2048,7 +2122,7 @@ impl State {
                     );
                     if save_defaults {
                         // Append the defaults-saved note to whatever spawn_wizard_agent
-                        // wrote (typically "Spawned <name>") to keep both signals visible.
+                        // wrote to keep both signals visible.
                         let prev = self.status_message.take().unwrap_or_default();
                         self.status_message = Some(if prev.is_empty() {
                             "Defaults saved for n".to_string()
@@ -2079,27 +2153,11 @@ impl State {
         sandbox_level_override: Option<String>,
         sandbox_backend_override: Option<sandbox_backend::SandboxBackend>,
     ) {
-        match agent::spawn_agent_custom(
-            &self.config,
-            &mut self.next_agent_id,
-            &self.agents,
-            name,
-            agent_type,
-            provider,
-            project_dir,
-            self.launch_dir.as_deref(),
-            sandbox_level_override,
-            sandbox_backend_override,
-        ) {
-            Ok(info) => {
-                self.status_message = Some(format!("Spawned {}", info.name));
-                self.record_recent_project_dir(&info.project_dir);
-                self.agents.push(info);
-                self.hide_all_agent_panes();
-                // Queue focus until reconciliation discovers the new terminal pane.
-                self.focus_agent_by_index(self.agents.len() - 1);
-                self.sort_agents_by_dir();
-            }
+        match self.queue_launch(SavedAgentInfo {
+            name, agent_type: agent_type.into(), provider, project_dir, group: None,
+            sandbox_level: sandbox_level_override, sandbox_backend: sandbox_backend_override,
+        }, false) {
+            Ok(()) => self.status_message = Some("Opening agent pane…".into()),
             Err(e) => {
                 self.status_message = Some(e);
             }
@@ -2181,6 +2239,7 @@ impl State {
         if self.selected_index >= self.agents.len() { return; }
 
         let agent = self.agents.remove(self.selected_index);
+        self.launches.retain(|_, attempt| !(attempt.rerun_row && attempt.info.id == agent.id));
         let name = agent.name.clone();
         let was_focused = self.focused_agent.as_deref() == Some(agent.id.as_str());
         agent::stop_agent(&agent);
@@ -2200,13 +2259,6 @@ impl State {
         if focus_successor && has_successor {
             self.focus_agent_by_index(self.selected_index);
         }
-    }
-
-    /// Hide all agent floating panes (used after spawn to prevent unwanted pane visibility).
-    fn hide_all_agent_panes(&mut self) {
-        pane_manager::hide_agent_panes(&self.agents, None, &self.config.agent_layout);
-        self.focused_agent = None;
-        self.pending_agent_geometry = None;
     }
 
     /// Unfocus the currently focused agent (hide its pane).
@@ -2230,10 +2282,13 @@ impl State {
             Err(_) => return, // silently ignore malformed messages
         };
 
-        let agent = match self.agents.iter_mut().find(|a| a.id == msg.agent_id) {
-            Some(a) => a,
-            None => return, // unknown agent, ignore
+        // Early hooks for a rerun must not promote the previous stopped row.
+        let pending = self.launches.values_mut().find(|a| a.deadline.is_some() && a.info.id == msg.agent_id);
+        let agent = match pending {
+            Some(a) if a.rerun_row => Some(&mut a.info),
+            other => self.agents.iter_mut().find(|a| a.id == msg.agent_id).or_else(|| other.map(|a| &mut a.info)),
         };
+        let Some(agent) = agent else { return };
 
         // LINCE-118 + LINCE-119: legacy event handling removed.
         // - `ignore_wrapper_start` / `start` aliases: gone, alongside the
@@ -2601,6 +2656,22 @@ impl State {
     /// The actual quit happens in the RunCommandResult handler after
     /// the save command completes successfully.
     fn save_and_quit(&mut self) {
+        if self.cancelled_saved_restore {
+            self.status_message = Some(self.cancelled_restore_message());
+            set_timeout(3.0);
+            return;
+        }
+        if self.loading_saved_state || self.pending_restore.is_some()
+            || self.launches.values().any(|attempt| attempt.deadline.is_some())
+        {
+            self.status_message = Some(if self.launches.values().any(launch::Attempt::can_cancel) {
+                "Launches pending; X cancels pending launches, or retry save-and-quit shortly"
+            } else {
+                "Launch checks pending; retry save-and-quit shortly"
+            }.into());
+            set_timeout(3.0);
+            return;
+        }
         let dir = match self.launch_dir.as_deref() {
             Some(d) => d,
             None => {
@@ -2627,41 +2698,325 @@ impl State {
         }
     }
 
+    fn cancelled_restore_message(&self) -> String {
+        format!("{}+Q quits without saving; cancelled restore entries are kept in the saved file",
+            self.config.keybinding_style.modifier())
+    }
+
+    fn cancel_pending_launches(&mut self) {
+        let tokens: Vec<_> = self.launches.iter().filter(|(_, attempt)| attempt.can_cancel())
+            .map(|(token, _)| token.clone()).collect();
+        for token in &tokens {
+            let attempt = self.discard_launch(token).unwrap();
+            self.cancelled_saved_restore |= attempt.restore && !attempt.is_rerun();
+            if attempt.pane.is_none() && !attempt.closed {
+                // The pane-open notification may arrive after the cancel.
+                self.cancelled_launches_without_pane.insert(token.clone(), None);
+            }
+        }
+        self.status_message = Some(if self.cancelled_saved_restore {
+            self.cancelled_restore_message()
+        } else if tokens.is_empty() {
+            "No pending setup to cancel".into()
+        } else {
+            "Pending launches cancelled; retry save-and-quit".into()
+        });
+        set_timeout(3.0);
+    }
+
     /// Re-spawn agents from saved state.
     fn restore_agents(&mut self, saved_agents: Vec<SavedAgentInfo>) {
-        let mut spawned = 0u32;
         for saved in saved_agents {
-            match agent::spawn_agent_custom(
-                &self.config,
-                &mut self.next_agent_id,
-                &self.agents,
-                saved.name,
-                &saved.agent_type,
-                saved.provider,
-                saved.project_dir,
-                self.launch_dir.as_deref(),
-                saved.sandbox_level,
-                saved.sandbox_backend,
-            ) {
-                Ok(mut info) => {
-                    info.group = saved.group;
-                    self.agents.push(info);
-                    spawned += 1;
+            if let Err(e) = self.queue_launch(saved, true) {
+                self.restore_failures.push((false, format!("Restore: {e}")));
+            }
+        }
+    }
+
+    fn insert_launched_agent(&mut self, info: AgentInfo) -> usize {
+        // Insert ahead of a later saved entry without rearranging any rows
+        // already visible to the user. Ordinary new launches still append.
+        let index = if self.manual_agent_order {
+            self.restore_order.iter().position(|id| id == &info.id).and_then(|rank| {
+                self.agents.iter().position(|a| self.restore_order[rank + 1..].contains(&a.id))
+            })
+        } else { None }.unwrap_or(self.agents.len());
+        if index <= self.selected_index && self.selected_index < self.agents.len() {
+            self.selected_index += 1;
+        }
+        self.agents.insert(index, info);
+        index
+    }
+
+    fn queue_launch(&mut self, saved: SavedAgentInfo, restore: bool) -> Result<(), String> {
+        // Reserve the capacity and icon of in-flight launches, without adding
+        // them to the dashboard or letting normal pane reconciliation claim them.
+        let mut reserved = self.agents.clone();
+        for attempt in self.launches.values() {
+            if attempt.deadline.is_some() && !self.agents.iter().any(|a| a.id == attempt.info.id) {
+                reserved.push(attempt.info.clone());
+            }
+        }
+        if reserved.len() >= self.config.max_agents {
+            return Err(format!("Max agents reached ({}). Kill one or increase max_agents in config.", self.config.max_agents));
+        }
+        let agent::Launch { mut info, command, token } = agent::spawn_agent_custom(
+            &self.config, &mut self.next_agent_id, &reserved, saved.name, &saved.agent_type,
+            saved.provider, saved.project_dir, self.launch_dir.as_deref(), self.host_home.as_deref(),
+            saved.sandbox_level, saved.sandbox_backend,
+        )?;
+        info.group = saved.group;
+        if restore { self.restore_order.push(info.id.clone()); }
+        if !restore { self.ui_generation = self.ui_generation.wrapping_add(1); }
+        let mut attempt = launch::Attempt::new(info, restore, self.ui_generation);
+        if !restore {
+            self.launch_notice_order += 1;
+            attempt.notice_order = self.launch_notice_order;
+        }
+        self.launches.insert(token.clone(), attempt);
+        // Suppressed at creation, not "open and hide": a rejected attempt
+        // must not switch the user's focus even for one Zellij frame.
+        if let Some(PaneId::Terminal(pane)) = open_command_pane_background(
+            command, BTreeMap::from([(launch::TOKEN.into(), token.clone())]),
+        ) {
+            self.launches.get_mut(&token).unwrap().bind(pane);
+        }
+        self.advance_launch(&token);
+        Ok(())
+    }
+
+    fn receive_launch_result(&mut self, context: &BTreeMap<String, String>, code: Option<i32>, output: &[u8]) -> bool {
+        let Some(token) = context.get(launch::TOKEN) else { return false };
+        let Some(epoch) = context.get("epoch").and_then(|s| s.parse().ok()) else { return false };
+        let Some(attempt) = self.launches.get_mut(token) else { return false };
+        match attempt.receive(token, epoch, code, output) {
+            Ok(Some(launch::Decision::Rejected { reason, reason_kind })) => self.fail_launch(token, &reason, Some(reason_kind)),
+            Ok(decision) => {
+                if decision == Some(launch::Decision::Accepted) { attempt.accepted = true; }
+                self.advance_launch(token)
+            }
+            Err(()) => self.fail_launch(token, "host launch guard unavailable; reinstall the dashboard or check its Python runtime", None),
+        }
+    }
+
+    fn begin_launch_rerun(&mut self, token: &str, pane: u32) -> bool {
+        let Some(attempt) = self.launches.get_mut(token) else { return false };
+        if !attempt.bind(pane) { return false; }
+        if let Some(row) = self.agents.iter_mut().find(|a| a.id == attempt.info.id) {
+            // Keep the previous row and its manual slot until this generation
+            // is verified. Buffer new runtime signals on the attempt instead.
+            row.status = AgentStatus::Stopped;
+            attempt.info = row.clone();
+            attempt.rerun_row = true;
+        }
+        attempt.info.status = AgentStatus::Unknown;
+        attempt.info.last_error = None;
+        attempt.info.exit_code = None;
+        attempt.info.transcript_path = None;
+        attempt.info.enforced = None;
+        attempt.info.last_polled_event = None;
+        attempt.info.started_at = Some(config::now_secs());
+        attempt.rerun();
+        self.launch_notice_order += 1;
+        attempt.notice_order = self.launch_notice_order;
+        true
+    }
+
+    fn advance_launches(&mut self) -> bool {
+        self.close_late_cancelled_panes();
+        let tokens: Vec<_> = self.launches.iter().filter(|(_, a)| a.deadline.is_some())
+            .map(|(token, _)| token.clone()).collect();
+        let mut changed = false;
+        for token in tokens { changed |= self.advance_launch(&token); }
+        changed
+    }
+
+    fn close_late_cancelled_panes(&mut self) {
+        self.cancelled_launches_without_pane.retain(|_, id| {
+            if let Some(id) = *id {
+                if get_pane_info(PaneId::Terminal(id)).is_some() {
+                    close_terminal_pane(id);
+                    return false;
                 }
-                Err(e) => {
-                    self.status_message = Some(format!("Restore error: {}", e));
-                    break;
+            }
+            true
+        });
+    }
+
+    fn advance_launch(&mut self, token: &str) -> bool {
+        let Some(attempt) = self.launches.get_mut(token) else { return false };
+        if attempt.deadline.is_none() { return false; }
+        let pane = attempt.pane.and_then(|id| get_pane_info(PaneId::Terminal(id)));
+        if attempt.accepted {
+            if attempt.closed {
+                if self.agents.iter().any(|a| a.id == attempt.info.id) {
+                    // The user closed a previously registered pane during its
+                    // final read; normal reconciliation owns the stopped row.
+                    self.launches.remove(token);
+                    return false;
+                }
+                return self.fail_launch(token, "command pane closed before verification", None);
+            }
+            if let Some(pane) = &pane {
+                if pane.exited && attempt.exited.is_none() {
+                    // The screen can learn about the exit before this plugin
+                    // receives CommandPaneExited. Don't focus a held pane.
+                    attempt.exit(pane.exit_status);
+                } else {
+                    return self.register_launch(token, pane.id);
                 }
             }
         }
-        if spawned > 0 {
-            self.sort_agents_by_dir();
-            self.hide_all_agent_panes();
-            // Auto-focus the first restored agent. Newly spawned panes may not
-            // be present in this manifest yet, so queue the focus when needed.
-            self.focus_agent_by_index(0);
-            self.status_message = Some(format!("Restored {} agents", spawned));
-            set_timeout(3.0);
+        if attempt.expired(std::time::Instant::now(), pane.as_ref().is_some_and(|p| !p.exited)) {
+            let reason = if attempt.accepted { "policy accepted, but no command pane could be verified" }
+                else if attempt.read_failed { "launch unverified: could not read a valid host guard result" }
+                else { "launch unverified: no fresh host guard result" };
+            return self.fail_launch(token, reason, None);
+        }
+        if !self.launch_poll_armed {
+            self.launch_poll_armed = true;
+            set_timeout(launch::POLL_SECONDS);
+        }
+        if let Some(home) = &self.host_home {
+            if let Some(guard) = agent::guard_path(home).to_str() {
+                attempt.read(guard, token);
+            }
+        }
+        false
+    }
+
+    fn register_launch(&mut self, token: &str, pid: u32) -> bool {
+        let attempt = self.launches.get_mut(token).unwrap();
+        attempt.deadline = None;
+        let mut info = attempt.info.clone();
+        info.pane_id = Some(pid);
+        if let Some(exit) = attempt.exited {
+            info.status = AgentStatus::Stopped;
+            info.exit_code = exit;
+            info.last_error = exit.filter(|&c| c != 0).map(|c| format!("Process exited with code {c}"));
+        }
+        if let Some(a) = self.agents.iter_mut().find(|a| a.id == info.id) {
+            if std::mem::take(&mut attempt.rerun_row) {
+                // A rename while waiting belongs to the retained row.
+                info.name = std::mem::take(&mut a.name);
+                *a = info;
+                return true;
+            }
+            // Exit recheck of an already registered command; don't discard
+            // newer metadata (e.g. an edit/hook) from the visible row.
+            a.status = info.status;
+            a.exit_code = info.exit_code;
+            a.last_error = info.last_error;
+            return true;
+        }
+        // Only a newly verified interactive launch can resolve this notice.
+        // Late outcomes must neither clear nor revive a newer decision.
+        if !attempt.restore && !attempt.is_rerun() && matches!(attempt.exited, None | Some(Some(0)))
+            && attempt.notice_order >= self.interactive_notice_order
+        {
+            self.interactive_notice_order = attempt.notice_order;
+            self.launch_rejection = None;
+        }
+        let focus = attempt.focus_at == Some(self.ui_generation) && attempt.exited.is_none()
+            && self.wizard.is_none() && self.name_prompt.is_none() && !self.messages_browser.open
+            && !self.voice.open && self.relay_state.is_none() && !self.show_help
+            && (!attempt.restore || (self.agents.is_empty() && !self.menu_open && !self.show_detail
+                && self.focused_agent.is_none() && self.pending_focus_agent.is_none()));
+        let recent = (!attempt.restore && attempt.focus_at.is_some()).then(|| info.project_dir.clone());
+        let restore = attempt.restore;
+        let title = agent::pane_title(&info.name, &info.agent_type, &self.config.agent_types, info.sandbox_level.as_deref(), &info.icon);
+        rename_pane_with_id(PaneId::Terminal(pid), &title);
+        let index = self.insert_launched_agent(info);
+        if focus {
+            if restore {
+                // Automatic focus must not obscure a refusal or feedback
+                // from a user action during the same restore batch.
+                let status = self.status_message.take();
+                self.focus_agent_by_index(index);
+                self.status_message = status;
+            } else {
+                self.focus_agent_by_index(index);
+            }
+        }
+        if let Some(dir) = recent { self.record_recent_project_dir(&dir); }
+        self.sort_agents_by_dir();
+        true
+    }
+
+    fn fail_launch(&mut self, token: &str, reason: &str, rejection: Option<launch::RejectionKind>) -> bool {
+        let rerun = self.launches.get(token).is_some_and(launch::Attempt::is_rerun);
+        self.retire_launch(token, reason, rejection, rerun)
+    }
+
+    fn retire_launch(&mut self, token: &str, reason: &str, rejection: Option<launch::RejectionKind>, rerun: bool) -> bool {
+        let Some(attempt) = self.discard_launch(token) else { return false };
+        let rejected = rejection.is_some();
+        // Prefix the reason (not a potentially long user-provided name) for
+        // narrow compact footers. Strip control characters from host output.
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ")
+            .replace(|c: char| c.is_control(), "�");
+        let name = attempt.info.name.replace(|c: char| c.is_control(), "�");
+        let label = if rerun { "Rerun" } else if attempt.restore { "Restore" } else { "Launch" };
+        let status = if rejected { " rejected" } else { "" };
+        let message = format!("{label}{status}: {reason} ({name})");
+        if rerun {
+            if self.rerun_failure.as_ref().is_none_or(|(order, _)| attempt.notice_order >= *order) {
+                self.rerun_failure = Some((attempt.notice_order, message));
+            }
+        } else if attempt.restore {
+            self.restore_failures.push((rejected, message));
+        } else if rejection == Some(launch::RejectionKind::MountPolicy) {
+            if attempt.notice_order >= self.interactive_notice_order {
+                if attempt.notice_order == self.launch_notice_order { self.status_message = None; }
+                self.interactive_notice_order = attempt.notice_order;
+                self.launch_rejection = Some(message);
+            }
+        } else { self.status_message = Some(message); }
+        self.sort_agents_by_dir();
+        true
+    }
+
+    fn discard_launch(&mut self, token: &str) -> Option<launch::Attempt> {
+        let attempt = self.launches.remove(token)?;
+        if let Some(index) = self.agents.iter().position(|a| a.id == attempt.info.id) {
+            self.agents.remove(index);
+            if index < self.selected_index { self.selected_index -= 1; }
+            self.selected_index = self.selected_index.min(self.agents.len().saturating_sub(1));
+        }
+        if self.focused_agent.as_ref() == Some(&attempt.info.id) {
+            self.focused_agent = None;
+            self.pending_agent_geometry = None;
+        }
+        if let Some(pid) = attempt.pane.filter(|_| !attempt.closed) { close_terminal_pane(pid); }
+        Some(attempt)
+    }
+
+    fn restore_failure(&self) -> Option<&str> {
+        // A later generic error shouldn't cover a policy rejection in a
+        // mixed restore. Reasons survive transient footer status timeouts.
+        self.restore_failures.iter().rev().find(|(rejected, _)| *rejected)
+            .or_else(|| self.restore_failures.last()).map(|(_, reason)| reason.as_str())
+    }
+
+    fn recent_launch_notices(&self) -> [Option<(&str, &'static str)>; 2] {
+        let interactive = self.launch_rejection.as_deref().map(|msg| (msg, "Launch refused"));
+        let rerun = self.rerun_failure.as_ref().map(|(_, msg)| (msg.as_str(), "Rerun issue"));
+        if interactive.is_none() || self.rerun_failure.as_ref().is_some_and(|(order, _)| *order > self.interactive_notice_order) {
+            [rerun, interactive]
+        } else {
+            [interactive, rerun]
+        }
+    }
+
+    fn footer_status(&self) -> dashboard::Footer<'_> {
+        let recent = self.recent_launch_notices().map(|notice| notice.map(|(message, _)| message));
+        let mut notices = recent.into_iter().chain([self.restore_failure()]).flatten();
+        let durable = notices.clone().next().is_some();
+        let primary = self.status_message.as_deref().or_else(|| notices.next()).or(self.config_error.as_deref());
+        dashboard::Footer {
+            primary,
+            additional_notices: std::array::from_fn(|_| notices.next()),
+            launch_notice: durable,
         }
     }
 }
@@ -2671,6 +3026,13 @@ impl State {
         if self.bar_ids.is_empty() { return; }
         let mut snapshot = attention::Snapshot::from_agents(&self.agents,
             self.focused_agent.as_deref(), &self.config, self.config_error.as_deref());
+        snapshot.launch_notice = if let Some((_, label)) = self.recent_launch_notices()[0] {
+            Some(label.into())
+        } else if self.restore_failures.iter().any(|(rejected, _)| *rejected) {
+            Some("Restore refused".into())
+        } else if !self.restore_failures.is_empty() {
+            Some("Restore issue".into())
+        } else { None };
         if self.messages_error.is_some() {
             snapshot.mailbox = "Communication unavailable".into();
         } else if let Some(messages) = &self.messages {
@@ -2794,9 +3156,7 @@ impl State {
             }
         }
 
-        let config_warning = self.config_error.as_deref();
-        let effective_status = self.status_message.as_deref().or(config_warning)
-            .or(if self.menu_open { Some("m: Conversations") } else { None });
+        let effective_status = self.footer_status();
 
         let detail_id = if self.show_detail {
             self.agents.get(self.selected_index).map(|a| a.id.as_str())
@@ -3006,6 +3366,177 @@ impl State {
 #[cfg(test)]
 mod managed_ui_tests {
     use super::*;
+
+    #[test]
+    fn cancelled_restore_ignores_late_receipts_and_preserves_saved_file() {
+        let mut state = State::default();
+        let info = dashboard::preview_agent("starting", AgentStatus::Unknown);
+        state.launches.insert("cancelled-token".into(), launch::Attempt::new(info, true, 0));
+        assert!(state.handle_key(KeyWithModifier::new(BareKey::Char('X'))));
+        assert!(state.cancelled_launches_without_pane.contains_key("cancelled-token"));
+        assert!(!state.receive_launch_result(&BTreeMap::from([
+            (launch::TOKEN.into(), "cancelled-token".into()), ("epoch".into(), "0".into()),
+        ]), Some(0), b"{}"));
+        assert!(state.agents.is_empty());
+        state.save_and_quit();
+        assert!(state.status_message.as_deref().unwrap().starts_with("Alt+Q quits without saving"));
+    }
+
+    #[test]
+    fn rerun_updates_the_manually_moved_row_in_place_after_verification() {
+        let mut state = State::default();
+        let mut first = dashboard::preview_agent("first", AgentStatus::Stopped);
+        first.pane_id = Some(7);
+        let second = dashboard::preview_agent("second", AgentStatus::Running);
+        state.restore_order = vec![first.id.clone(), second.id.clone()];
+        state.agents = vec![first.clone(), second];
+        state.move_selected_agent(true);
+        state.launches.insert("first-token".into(), launch::Attempt::new(first, true, 0));
+
+        assert!(state.begin_launch_rerun("first-token", 7));
+        assert_eq!(state.selected_index, 1);
+        assert_eq!(state.agents[1].name, "first");
+        assert_eq!(state.agents[1].status, AgentStatus::Stopped);
+        state.register_launch("first-token", 7);
+        assert_eq!(state.agents[0].name, "second");
+        assert_eq!(state.agents[state.selected_index].name, "first");
+        assert_eq!(state.agents[1].status, AgentStatus::Unknown);
+    }
+
+    #[test]
+    fn late_saved_entry_inserts_before_later_entry_without_moving_selection() {
+        let mut state = State::default();
+        state.manual_agent_order = true;
+        state.restore_order = vec!["first".into(), "second".into()];
+        let mut first = dashboard::preview_agent("Z first", AgentStatus::Unknown);
+        first.id = "first".into();
+        let mut second = dashboard::preview_agent("A second", AgentStatus::Unknown);
+        second.id = "second".into();
+        let mut first = launch::Attempt::new(first, true, 0);
+        first.focus_at = None;
+        let mut second = launch::Attempt::new(second, true, 0);
+        second.focus_at = None;
+        second.exit(Some(2));
+        state.launches.insert("first-token".into(), first);
+        state.launches.insert("second-token".into(), second);
+
+        state.register_launch("second-token", 2);
+        assert_eq!(state.agents[0].status, AgentStatus::Stopped);
+        state.register_launch("first-token", 1);
+        assert_eq!(state.agents[0].id, "first");
+        assert_eq!(state.agents[0].status, AgentStatus::Unknown);
+        assert_eq!(state.agents[state.selected_index].id, "second");
+    }
+
+    #[test]
+    fn refused_restore_keeps_the_footer_reason_after_transient_status_clears() {
+        let mut state = State::default();
+        state.config.compact = true;
+        state.focused_agent = Some("different-pane".into());
+        let info = dashboard::preview_agent("refused", AgentStatus::Unknown);
+        state.launches.insert("token".into(), launch::Attempt::new(info, true, 0));
+        assert!(state.fail_launch("token", "mask_mount_points requires bwrap", Some(launch::RejectionKind::MountPolicy)));
+        assert!(state.agents.is_empty());
+        assert!(state.launches.is_empty());
+        assert_eq!(state.focused_agent.as_deref(), Some("different-pane"));
+        state.status_message = Some("Later quick-launch feedback".into());
+        let frame = render_output::capture(|| state.render_controller(24, 90));
+        assert!(frame.contains("Later quick-launch feedback"));
+        assert!(!frame.contains("Restore rejected"));
+        state.status_message = None;
+        let frame = render_output::capture(|| state.render_controller(24, 90));
+        assert!(frame.contains("Restore rejected: mask_mount_points requires bwrap"));
+        assert!(!frame.contains("Spawned") && !frame.contains("Restored"));
+    }
+
+    #[test]
+    fn refused_interactive_launch_keeps_its_reason_after_unrelated_feedback() {
+        let mut state = State::default();
+        state.config.compact = true;
+        let info = dashboard::preview_agent("refused", AgentStatus::Unknown);
+        state.launches.insert("token".into(), launch::Attempt::new(info, false, 0));
+        state.status_message = Some("Opening agent pane…".into());
+        assert!(state.fail_launch("token", "mask_mount_points requires bwrap", Some(launch::RejectionKind::MountPolicy)));
+
+        let reason = "Launch rejected: mask_mount_points requires bwrap (refused)";
+        assert_eq!(state.footer_status().primary, Some(reason));
+        assert!(state.agents.is_empty() && state.restore_failures.is_empty());
+        state.status_message = Some("Focused another agent".into());
+        assert_eq!(state.footer_status().primary, Some("Focused another agent"));
+        state.status_message = None;
+        assert_eq!(state.footer_status().primary, Some(reason));
+        assert!(state.footer_status().launch_notice);
+    }
+
+    fn notice_attempt(state: &mut State, token: &str, order: u64, restore: bool, rerun: bool) {
+        let mut info = dashboard::preview_agent(token, AgentStatus::Unknown);
+        info.id = token.into();
+        let mut attempt = launch::Attempt::new(info, restore, 0);
+        if rerun { attempt.rerun(); }
+        attempt.focus_at = None;
+        attempt.notice_order = order;
+        state.launches.insert(token.into(), attempt);
+    }
+
+    #[test]
+    fn interactive_policy_notice_follows_request_order_across_rejections_and_successes() {
+        let mut state = State::default();
+        let policy = Some(launch::RejectionKind::MountPolicy);
+        notice_attempt(&mut state, "old-success", 1, false, false);
+        notice_attempt(&mut state, "old-rejection", 2, false, false);
+        notice_attempt(&mut state, "current", 3, false, false);
+        notice_attempt(&mut state, "broken-profile", 4, false, false);
+        notice_attempt(&mut state, "bad-exit", 5, false, false);
+        notice_attempt(&mut state, "late-rejection", 6, false, false);
+        notice_attempt(&mut state, "retry", 7, false, false);
+        assert!(state.fail_launch("current", "policy issue", policy));
+        assert!(state.register_launch("old-success", 1));
+        assert!(state.fail_launch("old-rejection", "out of order", policy));
+        assert!(state.footer_status().primary.unwrap().contains("policy issue"));
+
+        assert!(state.fail_launch("broken-profile", "missing profile", Some(launch::RejectionKind::Other)));
+        assert!(state.footer_status().primary.unwrap().contains("missing profile"));
+        state.status_message = None;
+        assert!(state.footer_status().primary.unwrap().contains("policy issue"));
+
+        state.launches.get_mut("bad-exit").unwrap().exit(Some(7));
+        assert!(state.register_launch("bad-exit", 2));
+        assert!(state.footer_status().primary.unwrap().contains("policy issue"));
+        assert!(state.register_launch("retry", 3));
+        assert!(state.footer_status().primary.is_none());
+        assert!(state.fail_launch("late-rejection", "late", policy));
+        assert!(state.footer_status().primary.is_none());
+    }
+
+    #[test]
+    fn full_agents_shows_restore_and_both_interactive_notices_in_request_order() {
+        let mut state = State::default();
+        let policy = Some(launch::RejectionKind::MountPolicy);
+        notice_attempt(&mut state, "saved", 0, true, false);
+        notice_attempt(&mut state, "manual", 1, false, false);
+        notice_attempt(&mut state, "old-rerun", 2, true, true);
+        notice_attempt(&mut state, "new-rerun", 3, true, true);
+        assert!(state.fail_launch("saved", "original restore reason", policy));
+        assert!(state.fail_launch("new-rerun", "new rerun reason", None));
+        assert!(state.fail_launch("old-rerun", "out of order", None));
+        assert!(state.fail_launch("manual", "older policy reason", policy));
+        assert_eq!(state.recent_launch_notices()[0].unwrap().1, "Rerun issue");
+        assert!(state.footer_status().primary.unwrap().contains("new rerun reason"));
+
+        state.menu_open = true;
+        state.status_message = Some("Focused another agent".into());
+        let frame = render_output::capture(|| state.render_controller(24, 80));
+        let markers = ["Focused another agent", "new rerun reason", "older policy reason", "original restore reason"];
+        let positions = markers.map(|message| frame.find(message).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+
+        notice_attempt(&mut state, "new-manual", 4, false, false);
+        state.status_message = None;
+        assert!(state.fail_launch("new-manual", "newer policy reason", policy));
+        assert_eq!(state.recent_launch_notices()[0].unwrap().1, "Launch refused");
+        assert!(state.footer_status().primary.unwrap().contains("newer policy reason"));
+    }
+
     #[test]
     fn repeated_permission_cwd_reply_does_not_restart_initialization() {
         let mut state = State::default();
@@ -3014,7 +3545,7 @@ mod managed_ui_tests {
         let context = std::collections::BTreeMap::from([
             (config::CMD_TYPE_KEY.to_owned(), CMD_GET_CWD.to_owned()),
         ]);
-        state.update(Event::RunCommandResult(Some(0), b"/duplicate-reply\n".to_vec(), vec![], context));
+        state.update(Event::RunCommandResult(Some(0), b"/duplicate-home\0/duplicate-reply\n".to_vec(), vec![], context));
         assert_eq!(state.launch_dir.as_deref(), Some("/already-initialized"));
         assert!(!state.voice.pending);
         assert_eq!(state.next_agent_id, 7);
