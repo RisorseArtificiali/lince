@@ -2,7 +2,9 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -27,6 +29,9 @@ class PluginInstallTest(unittest.TestCase):
         self.bin_dir.mkdir()
         self.tmp_dir.mkdir()
         (self.module / "plugin").mkdir(parents=True)
+        (self.root / "sandbox").mkdir()
+        shutil.copy2(ROOT / "lince-dashboard-guard", self.module)
+        shutil.copy2(ROOT.parent / "sandbox/mount_masking.py", self.root / "sandbox")
         if INSTALLER.exists():
             shutil.copy2(INSTALLER, self.module / "install-plugin.sh")
         shutil.copy2(ROOT / "plugin/build.sh", self.module / "plugin/build.sh")
@@ -67,6 +72,17 @@ class PluginInstallTest(unittest.TestCase):
     def installed(self) -> Path:
         return self.home / ".config/zellij/plugins/lince-dashboard.wasm"
 
+    @property
+    def launch_dir(self) -> Path:
+        return self.home / ".local/share/lince/dashboard-launch-v1"
+
+    def assert_helper_installed(self) -> None:
+        self.assertEqual((self.launch_dir / "mount_masking.py").read_bytes(),
+                         (ROOT.parent / "sandbox/mount_masking.py").read_bytes())
+        self.assertEqual(stat.S_IMODE((self.launch_dir / "lince-dashboard-guard").stat().st_mode), 0o755)
+        self.assertEqual({entry.name for entry in self.launch_dir.iterdir()},
+                         {"mount_masking.py", "lince-dashboard-guard"})
+
     def test_default_installs_verified_release_without_rust(self) -> None:
         self.write_release()
         for command in ("cargo", "rustc", "rustup"):
@@ -76,6 +92,7 @@ class PluginInstallTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.installed.read_bytes(), b"release wasm")
+        self.assert_helper_installed()
         self.assertFalse(self.command_log.exists(), self.command_log.read_text() if self.command_log.exists() else "")
         self.assertEqual(list(self.tmp_dir.iterdir()), [])
         self.assertEqual(
@@ -95,6 +112,58 @@ class PluginInstallTest(unittest.TestCase):
         self.assertIn("--build-from-source", result.stdout + result.stderr)
         self.assertEqual(self.installed.read_bytes(), b"known good")
         self.assertEqual(list(self.installed.parent.glob(".lince-dashboard.wasm.new.*")), [])
+        self.assertFalse(self.launch_dir.exists())
+
+    def test_missing_helper_source_keeps_existing_plugin_and_release_version(self) -> None:
+        self.installed.parent.mkdir(parents=True)
+        self.installed.write_bytes(b"known good")
+        self.write_release()
+        (self.root / "sandbox/mount_masking.py").unlink()
+
+        result = self.run_installer()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mount_masking.py", result.stderr)
+        self.assertEqual(self.installed.read_bytes(), b"known good")
+        self.assertFalse((self.launch_dir.parent / "release-version").exists())
+        self.assertEqual(list(self.launch_dir.iterdir()), [])
+
+    def test_installed_helper_uses_bootstrap_python_without_requiring_it_on_path(self) -> None:
+        self.write_release()
+        self.write_command("python3", "exit 99\n")
+        managed = self.home / ".local/share/lince/python/bin/python3"
+        managed.parent.mkdir(parents=True)
+        managed.symlink_to(sys.executable)
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        read = subprocess.run([self.launch_dir / "lince-dashboard-guard", "read", "missing"],
+                              env={**os.environ, "HOME": str(self.home), "PATH": str(self.bin_dir)},
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(read.returncode, 3, read.stderr)
+        self.assertEqual(read.stdout, "")
+
+    def test_uninstall_cleans_owned_helper_and_results_in_disposable_home(self) -> None:
+        self.write_release()
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        state_dir = self.home / ".local/state/lince/dashboard-launch-v1"
+        state_dir.mkdir(parents=True)
+        (state_dir / "old.json").write_text("{}")
+        (state_dir.parent / "unrelated").touch()
+        (self.launch_dir / "unrelated").touch()
+        shutil.copy2(ROOT / "uninstall.sh", self.module)
+        (self.root / "lince-messages").mkdir()
+        (self.root / "lince-messages/uninstall.sh").write_text("exit 0\n")
+
+        uninstall = subprocess.run(["/bin/bash", self.module / "uninstall.sh"], input="y" + "n" * 32,
+                                   env={**os.environ, "HOME": str(self.home)},
+                                   capture_output=True, text=True, check=False)
+
+        self.assertEqual(uninstall.returncode, 0, uninstall.stdout + uninstall.stderr)
+        self.assertFalse(self.installed.exists())
+        self.assertFalse(state_dir.exists())
+        self.assertTrue((state_dir.parent / "unrelated").exists())
+        self.assertEqual([entry.name for entry in self.launch_dir.iterdir()], ["unrelated"])
 
     def test_download_failure_does_not_fall_back_or_create_partial_plugin(self) -> None:
         for command in ("cargo", "rustc", "rustup"):
@@ -158,6 +227,7 @@ class PluginInstallTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.installed.read_bytes(), b"source wasm")
+        self.assert_helper_installed()
         self.assertEqual(self.command_log.read_text().splitlines(), ["cargo"])
 
 

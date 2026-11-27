@@ -7,10 +7,12 @@ RELEASE_BASE_URL="${LINCE_RELEASE_BASE_URL:-}"
 LATEST_RELEASE_URL="${LINCE_LATEST_RELEASE_URL:-https://github.com/RisorseArtificiali/lince/releases/latest}"
 PLUGIN_DIR="$HOME/.config/zellij/plugins"
 PLUGIN_DST="$PLUGIN_DIR/lince-dashboard.wasm"
+LAUNCH_DIR="$HOME/.local/share/lince/dashboard-launch-v1"
 VERSION_FILE="$HOME/.local/share/lince/release-version"
 BUILD_FROM_SOURCE=false
 WORK_DIR=""
 STAGED=""
+LAUNCH_STAGE=""
 
 for arg in "$@"; do
     case "$arg" in
@@ -32,6 +34,9 @@ cleanup() {
     fi
     if [ -n "$STAGED" ] && [ -f "$STAGED" ]; then
         rm -f "$STAGED"
+    fi
+    if [ -n "$LAUNCH_STAGE" ]; then
+        rm -rf "$LAUNCH_STAGE"
     fi
 }
 trap cleanup EXIT
@@ -131,6 +136,21 @@ if [ ! -f "$PLUGIN_SRC" ]; then
     exit 1
 fi
 
+# The release installer is run from the pinned release source. Deliver the
+# host contract and the canonical parser from that source before its WASM.
+if [ -L "$LAUNCH_DIR" ] || [ -d "$LAUNCH_DIR/lince-dashboard-guard" ] || [ -d "$LAUNCH_DIR/mount_masking.py" ]; then
+    echo "ERROR: unexpected dashboard launch helper install paths: $LAUNCH_DIR" >&2
+    exit 1
+fi
+mkdir -p "$LAUNCH_DIR"
+LAUNCH_STAGE="$(mktemp -d "$LAUNCH_DIR/.stage.XXXXXX")"
+install -m 755 "$SCRIPT_DIR/lince-dashboard-guard" "$LAUNCH_STAGE/lince-dashboard-guard"
+install -m 644 "$SCRIPT_DIR/../sandbox/mount_masking.py" "$LAUNCH_STAGE/mount_masking.py"
+if ! "$LAUNCH_STAGE/lince-dashboard-guard" --help >/dev/null; then
+    echo "ERROR: dashboard launch helper needs a working Python 3.11+ runtime." >&2
+    exit 1
+fi
+
 mkdir -p "$PLUGIN_DIR"
 STAGED="$PLUGIN_DIR/.lince-dashboard.wasm.new.$$"
 cp "$PLUGIN_SRC" "$STAGED"
@@ -139,6 +159,8 @@ if [ -f "$PLUGIN_DST" ]; then
     cp "$PLUGIN_DST" "$BACKUP"
     echo "Existing plugin backed up to: $BACKUP"
 fi
+mv -f "$LAUNCH_STAGE/mount_masking.py" "$LAUNCH_DIR/mount_masking.py"
+mv -f "$LAUNCH_STAGE/lince-dashboard-guard" "$LAUNCH_DIR/lince-dashboard-guard"
 mv "$STAGED" "$PLUGIN_DST"
 STAGED=""
 if [ "$BUILD_FROM_SOURCE" = false ] && [ "${LINCE_RECORD_RELEASE:-1}" = "1" ]; then

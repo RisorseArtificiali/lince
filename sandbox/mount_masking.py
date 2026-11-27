@@ -3,13 +3,17 @@
 Existing runner settings continue to use the legacy config loader.
 """
 
+import json
 import os
 import re
 import shlex
 import stat
 import sys
 import tomllib
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 
 _ESSENTIAL_MOUNT_POINTS = frozenset(map(Path, ("/", "/proc", "/dev", "/run")))
@@ -21,11 +25,165 @@ class MountMaskError(ValueError):
     """The mount masking policy cannot be safely selected."""
 
 
+DASHBOARD_LAUNCH_PROTOCOL = "1"
+DASHBOARD_HOST_HOME = "LINCE_DASHBOARD_LAUNCH_HOST_HOME"
+_LAUNCH_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_EXECUTION_ID = re.compile(r"[a-f0-9]{32}")
+_MAX_RESULT_BYTES = 32 * 1024
+
+
+class DashboardLaunchResult:
+    """Host-only receipt for one execution of a dashboard pane command."""
+
+    def __init__(self, token: str, home: Path | None = None):
+        if not _LAUNCH_ID.fullmatch(token):
+            raise ValueError("invalid dashboard launch token (expected 1–64 ASCII identifier characters)")
+        self.token = token
+        self.execution = uuid.uuid4().hex
+        self._name = f"{token}.json"
+        self._generation_name = f"{token}.generation"
+        home = home if home is not None else Path.home()
+        if not home.is_absolute():
+            raise ValueError("dashboard launch host HOME must be absolute")
+        self.directory = home / ".local/state/lince/dashboard-launch-v1"
+        self.accepted = False
+
+    @contextmanager
+    def _open_directory(self, create: bool = False):
+        if create:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise PermissionError(f"dashboard launch state directory must be owned by you and mode 0700: "
+                                      f"{self.directory}")
+            yield fd
+        finally:
+            os.close(fd)
+
+    def reset(self) -> None:
+        """Invalidate any previous result before policy checks or handoff."""
+        with self._open_directory(create=True) as fd:
+            try:
+                os.unlink(self._name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+    def _read_private(self, fd: int, name: str, limit: int) -> bytes:
+        file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(file_fd, "rb") as stream:
+            info = os.fstat(file_fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise PermissionError("dashboard launch state must be a private regular file (mode 0600)")
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("dashboard launch state is too large")
+        return raw
+
+    def _generation(self, fd: int) -> int | None:
+        try:
+            raw = self._read_private(fd, self._generation_name, 19)
+        except FileNotFoundError:
+            return None
+        if not re.fullmatch(rb"[1-9][0-9]{0,18}", raw):
+            raise ValueError("invalid dashboard launch generation")
+        return int(raw)
+
+    def _replace(self, fd: int, name: str, data: str) -> None:
+        temp = f".{self.token}.{self.execution}.new"
+        temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(temp_fd, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+            os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        finally:
+            try:
+                os.unlink(temp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+    def begin(self) -> None:
+        """Start one serialized pane execution; only the guard advances this counter."""
+        self.reset()
+        with self._open_directory() as fd:
+            generation = (self._generation(fd) or 0) + 1
+            if generation >= 10**19:
+                raise ValueError("dashboard launch generation exhausted")
+            # The old receipt is already gone. Readers can't see it paired
+            # with the new generation, even during the managed handoff.
+            self._replace(fd, self._generation_name, str(generation))
+
+    def _publish(self, status: str, reason: str = "", *, reason_kind: str | None = None) -> None:
+        result = {"token": self.token, "execution": self.execution, "status": status}
+        if status == "rejected":
+            result["reason"] = reason[:2048]
+            if reason_kind is not None:
+                result["reason_kind"] = reason_kind
+        with self._open_directory() as fd:
+            self._replace(fd, self._name, json.dumps(result, separators=(",", ":")) + "\n")
+
+    def accept(self) -> None:
+        self._publish("accepted")
+        self.accepted = True
+
+    def reject(self, reason: str, *, reason_kind: str | None = None) -> int:
+        # Preserve refusal even when the receipt cannot be written.
+        print(f"Error: {reason}", file=sys.stderr)
+        try:
+            self._publish("rejected", reason, reason_kind=reason_kind)
+        except OSError as exc:
+            print(f"Error: cannot publish dashboard launch rejection: {exc}", file=sys.stderr)
+        return 1
+
+    def read(self) -> str:
+        with self._open_directory() as fd:
+            generation = self._generation(fd)
+            raw = self._read_private(fd, self._name, _MAX_RESULT_BYTES)
+            if generation != self._generation(fd):
+                raise FileNotFoundError("dashboard launch changed during read")
+        result = json.loads(raw)
+        if (not isinstance(result, dict) or result.get("token") != self.token
+                or not isinstance(result.get("execution"), str) or not _EXECUTION_ID.fullmatch(result["execution"])
+                or result.get("status") not in ("accepted", "rejected")
+                or (result["status"] == "rejected" and not isinstance(result.get("reason"), str))):
+            raise ValueError("invalid dashboard launch result")
+        # The ordinal comes from the host-side counter, not the receipt writer.
+        result.pop("generation", None)
+        if generation is not None:
+            result["generation"] = generation
+        return json.dumps(result, separators=(",", ":"))
+
+
+def _policy_present(path: Path, key: str) -> bool:
+    """Only ENOENT is absence; a dangling policy link still selects that file."""
+    try:
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            # lstat follows intermediate links. Distinguish a missing file or
+            # directory from a broken redirect of the policy directory itself.
+            for parent in path.parents:
+                try:
+                    info = parent.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    parent.stat()
+                break
+            return False
+    except OSError as exc:
+        raise MountMaskError(f"{path}: cannot inspect {key}: {exc}") from exc
+
+
 def _read(path: Path, key: str) -> dict:
     try:
         with path.open("rb") as stream:
             return tomllib.load(stream)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise MountMaskError(f"{path}: invalid {key}: {exc}") from exc
 
 
@@ -77,27 +235,32 @@ def load_mount_mask_points(invocation_dir: Path, project_dir: Path) -> tuple[Pat
             path = root / relative
             # The legacy global file also appears at the command root when
             # invoked from HOME (or an alias of HOME); it is not a local
-            # override. Other local paths, even in the non-selected format,
-            # still get checked below.
-            if not (path.exists() or path.is_symlink()):
-                continue
-            if (relative == ".agent-sandbox/config.toml" and root.resolve() == home.resolve()
-                    and path.resolve() == (home / relative).resolve()):
-                continue
+            # override. Skip before probing: only global selection decides
+            # whether a broken legacy path matters when v2 is present.
             key = f"[{table_name}].mask_mount_points"
+            if relative == ".agent-sandbox/config.toml":
+                try:
+                    if root.resolve() == home.resolve():
+                        continue
+                except (OSError, RuntimeError) as exc:
+                    raise MountMaskError(f"{path}: cannot inspect {key}: {exc}") from exc
+            if not _policy_present(path, key):
+                continue
             table = _table(_read(path, key), table_name, path)
             if "mask_mount_points" in table:
-                raise MountMaskError(f"{label} config {path}: {key} is global-only")
+                raise MountMaskError(f"{key} is global-only; remove it from {label} config {path}")
 
     v2_path = home / ".config/lince/lince.toml"
-    if v2_path.exists() or v2_path.is_symlink():
-        table = _read(v2_path, "[filesystem].mask_mount_points")
+    v2_key = "[filesystem].mask_mount_points"
+    if _policy_present(v2_path, v2_key):
+        table = _read(v2_path, v2_key)
         _check_v2_version(table, v2_path)
         return _values(_table(table, "filesystem", v2_path), v2_path, "filesystem")
 
     legacy_path = home / ".agent-sandbox/config.toml"
-    if legacy_path.exists() or legacy_path.is_symlink():
-        return _values(_table(_read(legacy_path, "[sandbox].mask_mount_points"), "sandbox", legacy_path),
+    legacy_key = "[sandbox].mask_mount_points"
+    if _policy_present(legacy_path, legacy_key):
+        return _values(_table(_read(legacy_path, legacy_key), "sandbox", legacy_path),
                        legacy_path, "sandbox")
     return ()
 
@@ -105,12 +268,16 @@ def load_mount_mask_points(invocation_dir: Path, project_dir: Path) -> tuple[Pat
 def _mounted_points() -> set[Path]:
     """Read exact mountpoints from this process's mount namespace, decoding mountinfo escapes."""
     try:
-        lines = _MOUNTINFO.read_text(encoding="utf-8").splitlines()
+        # Only LF ends a record and ASCII space separates fields. In particular,
+        # do not translate literal CR or split on Unicode whitespace in a name.
+        lines = _MOUNTINFO.read_bytes().decode("utf-8").split("\n")
     except (OSError, UnicodeError) as exc:
         raise MountMaskError(f"cannot read {_MOUNTINFO} to check mounted paths: {exc}") from exc
+    if lines[-1] == "":
+        lines.pop()
     points = set()
     for line in lines:
-        fields = line.split()
+        fields = line.split(" ", 5)
         if len(fields) < 6 or fields[4] == "":
             raise MountMaskError(f"invalid {_MOUNTINFO}: cannot determine mounted paths")
         decoded = _MOUNT_ESCAPE.sub(lambda match: chr(int(match.group(1), 8)), fields[4])
@@ -118,14 +285,21 @@ def _mounted_points() -> set[Path]:
     return points
 
 
-def validate_mount_mask_points(paths: tuple[Path, ...]) -> tuple[Path, ...]:
-    """Validate without following links; order distinct points ancestor-first.
+class MountMaskDecision(NamedTuple):
+    """Validated overlay paths and the subset absent from the mount snapshot."""
 
-    A missing mountpoint is still masked: it may be a regular directory today
-    and a mounted volume on a later launch.
+    points: tuple[Path, ...]
+    unmounted: frozenset[Path]
+
+
+def inspect_mount_mask_points(paths: tuple[Path, ...]) -> MountMaskDecision:
+    """Validate without following links and retain the exact mountpoint snapshot.
+
+    Points are ordered ancestor-first. An existing directory that is not an
+    exact mountpoint remains in the mask plan.
     """
     if not paths:
-        return ()
+        return MountMaskDecision((), frozenset())
     validated = set()
     for raw in paths:
         if not raw.is_absolute() or "~" in raw.parts or ".." in raw.parts:
@@ -153,15 +327,43 @@ def validate_mount_mask_points(paths: tuple[Path, ...]) -> tuple[Path, ...]:
 
     mounted = _mounted_points()
     ordered = tuple(sorted(validated, key=lambda path: (len(path.parts), str(path))))
-    for point in ordered:
-        if point not in mounted:
+    return MountMaskDecision(ordered, frozenset(validated - mounted))
+
+
+def validate_mount_mask_points(paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    """Preserve the standalone run/learn warning and return the validated points."""
+    decision = inspect_mount_mask_points(paths)
+    for point in decision.points:
+        if point in decision.unmounted:
             print(f"agent-sandbox: warning: {point}: path is not mounted at launch; "
                   "masking the path anyway", file=sys.stderr)
-    return ordered
+    return decision.points
 
 
 def _within(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
+
+
+def dashboard_mount_summary(decision: MountMaskDecision, project: Path, raw_overrides: list[str]) -> str:
+    """Describe the generated launch plan, not the eventual sandbox state."""
+    title = "paths requested for masking" if raw_overrides else "planned tmpfs overlays"
+    lines = [f"Mount masking: {title}"]
+    for point in decision.points:
+        status = "not mounted at launch" if point in decision.unmounted else "mounted at launch"
+        lines.append(f"  {str(point)!r} ({status})")
+    overrides = ", ".join(repr(key) for key in raw_overrides) or "none"
+    lines.append(f"Raw bwrap overrides: {overrides}")
+    relation = ""
+    if project in decision.points:
+        relation = " at a mask point"
+    elif any(_within(project, point) for point in decision.points):
+        relation = " beneath a mask"
+    if raw_overrides:
+        workdir = "requested writable bind" + relation
+    else:
+        workdir = "writable, re-exposed" + relation if relation else "writable bind; not inside a mask"
+    lines.append(f"Workdir: {str(project)!r} ({workdir})")
+    return "\n".join(lines)
 
 
 def _dirs_between(parent: Path, child: Path) -> list[str]:
@@ -174,7 +376,12 @@ def _dirs_between(parent: Path, child: Path) -> list[str]:
     return result
 
 
-def mask_mount_args(paths: tuple[Path, ...], project_dir: Path) -> list[str]:
+def project_bind_args(project: Path, pins: tuple[Path, ...] = ()) -> list[str]:
+    """Bind the writable project, then pin any protected directory ancestors."""
+    return [item for path in (project, *pins) for item in ("--bind", str(path), str(path))]
+
+
+def mask_mount_args(paths: tuple[Path, ...], project_dir: Path, *, project_pins: tuple[Path, ...] = ()) -> list[str]:
     """Plan ordered overlays and a persistent project bind for an opt-in run."""
     args: list[str] = []
     project = project_dir.resolve()
@@ -187,7 +394,7 @@ def mask_mount_args(paths: tuple[Path, ...], project_dir: Path) -> list[str]:
     parents = [point for point in paths if _within(project, point)]
     if parents:
         args += _dirs_between(parents[-1], project)
-    args += ["--bind", str(project), str(project)]
+    args += project_bind_args(project, project_pins)
 
     # A project bind also overlays masks inside that project. Reapply those
     # masks so the project remains writable without revealing those children.
@@ -217,7 +424,9 @@ def _host_path(value: str) -> Path:
         raise MountMaskError(f"{value}: cannot inspect automatic mount path: {exc}") from exc
 
 
-def check_mount_exposures(argv: list[str], paths: tuple[Path, ...], project_dir: Path) -> None:
+def check_mount_exposures(argv: list[str], paths: tuple[Path, ...], project_dir: Path, *,
+                          project_pins: tuple[Path, ...] = (), protected_overlays: tuple[Path, ...] = (),
+                          require_workdir_bind: bool = False) -> None:
     """Fail closed if generated mounts reveal original content after masking.
 
     Call with the *final* bwrap argv, excluding explicit experimental raw args.
@@ -226,18 +435,27 @@ def check_mount_exposures(argv: list[str], paths: tuple[Path, ...], project_dir:
     if not paths:
         return
     mounts: list[tuple[str, Path | None, Path]] = []
+    lexical_targets: list[Path] = []
+
+    def add_mount(option: str, source: str | None, target: str) -> None:
+        mounts.append((option, _host_path(source) if source is not None else None, _host_path(target)))
+        if require_workdir_bind:
+            # Path strips redundant separators and dots but leaves '..':
+            # collapsing it could hide a symlink traversal in the sandbox.
+            lexical_targets.append(Path(target))
+
     i = 1
     while i < len(argv) and argv[i] != "--":
         option = argv[i]
         if option in _BIND_OPTIONS:
             if i + 2 >= len(argv):
                 raise MountMaskError(f"incomplete bwrap mount option: {option}")
-            mounts.append((option, _host_path(argv[i + 1]), _host_path(argv[i + 2])))
+            add_mount(option, argv[i + 1], argv[i + 2])
             i += 3
         elif option in _MOUNT_OPTIONS:
             if i + 1 >= len(argv):
                 raise MountMaskError(f"incomplete bwrap mount option: {option}")
-            mounts.append((option, None, _host_path(argv[i + 1])))
+            add_mount(option, None, argv[i + 1])
             i += 2
         elif option == "--setenv":
             i += 3
@@ -249,12 +467,26 @@ def check_mount_exposures(argv: list[str], paths: tuple[Path, ...], project_dir:
             i += 1
 
     project = project_dir.resolve()
+    if require_workdir_bind:
+        # A late runtime mount at the workdir or an ancestor can replace its
+        # host bind even when none of the configured masks overlap the project.
+        # Either spelling can shadow the workdir. Only a canonical destination
+        # can prove restoration: a host alias may be hidden by an earlier mount.
+        cover = next(((mount, lexical) for mount, lexical in zip(reversed(mounts), reversed(lexical_targets))
+                      if _within(project, mount[2]) or _within(project, lexical)), None)
+        if cover is None:
+            raise MountMaskError(f"missing generated bwrap bind for workdir {str(project)!r}")
+        (option, source, target), lexical = cover
+        if not (option == "--bind" and source == target == lexical):
+            raise MountMaskError(f"generated bwrap mount shadows the workdir at {str(target)!r}; "
+                                 "choose a different workdir")
+
     for point in paths:
         covering = [(option, src, dest) for option, src, dest in mounts if _within(point, dest)]
         if not covering:
             raise MountMaskError(f"{point}: missing mask mount in bwrap command")
         option, src, dest = covering[-1]
-        if not (option == "--tmpfs" and dest == point or
+        if not (option == "--tmpfs" and (dest == point or dest in protected_overlays) or
                 option == "--bind" and dest == project and point == project and src == project):
             raise MountMaskError(f"{point}: automatic mount at {dest} would re-expose a masked path; "
                                  "remove the overlapping mount or change mask_mount_points")
@@ -262,7 +494,9 @@ def check_mount_exposures(argv: list[str], paths: tuple[Path, ...], project_dir:
         for index, (option, src, dest) in enumerate(mounts):
             if src is None:
                 continue
-            if option == "--bind" and src == dest == project:
+            # Generated pins only self-bind parts of the already-authorized
+            # project immediately after the project bind, before inner masks.
+            if option == "--bind" and src == dest and (src == project or src in project_pins):
                 continue
             if _within(src, point):
                 # A subsequent tmpfs at the destination (or its ancestor)
