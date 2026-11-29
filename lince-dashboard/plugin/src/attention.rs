@@ -24,6 +24,8 @@ pub struct Snapshot {
     pub agents: Vec<Entry>,
     pub warning: Option<String>,
     #[serde(default)]
+    pub launch_notice: Option<String>,
+    #[serde(default)]
     pub mailbox: String,
     #[serde(default)]
     pub provenance: String,
@@ -52,7 +54,7 @@ impl Snapshot {
             mailbox: "Chat off".into(),
             provenance: "—".into(),
             keybinding_modifier: config.keybinding_style.modifier().into(),
-            theme: config.theme.clone(), warning: warning.map(str::to_owned),
+            theme: config.theme.clone(), warning: warning.map(str::to_owned), launch_notice: None,
             agents: agents.iter().enumerate().map(|(i, a)| Entry {
                 slot: i + 1, label: dashboard::compact_name(a),
                 status: dashboard::status_letter(&a.status),
@@ -109,7 +111,7 @@ impl Snapshot {
             }
             initial - space
         };
-        let left_width = if self.agents_only { 0 } else { 18.min(cols / 2) };
+        let left_width = if self.agents_only || (self.launch_notice.is_some() && cols < 48) { 0 } else { 18.min(cols / 2) };
         let center_width = cols - left_width;
         let mut center = vec![String::new(); rows.min(2)];
         let mut used = vec![0; center.len()];
@@ -117,7 +119,14 @@ impl Snapshot {
             let mut row = 0;
             let mut groups: Vec<_> = if self.summary_only { Vec::new() } else { self.groups(down).into_iter().skip(1).collect() };
             let modifier = &self.keybinding_modifier;
-            groups.push(vec![(format!("  {modifier}+d details"), theme::color("cyan"))]);
+            let details = (format!("  {modifier}+d details"), theme::color("cyan"));
+            if let Some(notice) = &self.launch_notice {
+                // Put durable launch feedback ahead of tabs so a busy or
+                // summary-only bar cannot push it offscreen.
+                groups.insert(0, vec![(format!("! {notice}"), theme::color("yellow")), details]);
+            } else {
+                groups.push(vec![details]);
+            }
             groups.push(vec![(format!("  {modifier}+h help"), theme::color("cyan"))]);
             for group in &groups {
                 let cells = cell_width(group);

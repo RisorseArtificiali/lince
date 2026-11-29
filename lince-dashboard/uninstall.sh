@@ -21,12 +21,28 @@ confirm() {
 
 # ── Plugin ─────────────────────────────────────────────────────────────
 PLUGIN="$HOME/.config/zellij/plugins/lince-dashboard.wasm"
+LAUNCH_DIR="$HOME/.local/share/lince/dashboard-launch-v1"
+LAUNCH_STATE="$HOME/.local/state/lince/dashboard-launch-v1"
+
+remove_launch_helper() {
+    if [ -d "$LAUNCH_DIR" ] && [ ! -L "$LAUNCH_DIR" ]; then
+        rm -f "$LAUNCH_DIR/lince-dashboard-guard" "$LAUNCH_DIR/mount_masking.py"
+        rmdir "$LAUNCH_DIR" 2>/dev/null || true
+    fi
+    rm -rf "$LAUNCH_STATE"
+}
+
 if [ -f "$PLUGIN" ]; then
     echo -e "${YELLOW}Found: $PLUGIN${NC}"
     if confirm "  Remove plugin?"; then
         bash "$SCRIPT_DIR/../lince-messages/uninstall.sh"
         rm -f "$PLUGIN" "${PLUGIN}.bak."* 2>/dev/null
+        remove_launch_helper
         echo -e "${GREEN}  ✓ Removed${NC}"
+    fi
+elif [ -e "$LAUNCH_DIR/lince-dashboard-guard" ] || [ -e "$LAUNCH_DIR/mount_masking.py" ] || [ -e "$LAUNCH_STATE" ]; then
+    if confirm "  Remove dashboard launch helper and results?"; then
+        remove_launch_helper
     fi
 else
     echo "  Plugin not found — skipping"

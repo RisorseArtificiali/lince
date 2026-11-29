@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use zellij_tile::prelude::*;
 
 use crate::config::{
-    shell_escape, AgentLayout, AgentTypeConfig, DashboardConfig, DEFAULT_SANDBOX_COMMAND,
+    shell_escape, AgentTypeConfig, DashboardConfig, DEFAULT_SANDBOX_COMMAND,
 };
 use crate::sandbox_backend::SandboxBackend;
 
@@ -429,8 +429,61 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Internal helper that does the actual spawn work.
-/// All public spawn functions resolve their parameters and delegate here.
+pub struct Launch {
+    pub info: AgentInfo,
+    pub command: CommandToRun,
+    pub token: String,
+}
+
+/// Only delegate policy to a literal, structurally known runner invocation.
+/// In particular don't hand off a custom project override: the runner checks
+/// its selected project instead of the guard workdir. Unrecognized forms are
+/// still executed verbatim by the guard if policy is empty.
+fn managed_runner(argv: &[String], workdir: &str) -> bool {
+    let [runner, run, args @ ..] = argv else { return false };
+    if runner != DEFAULT_SANDBOX_COMMAND || run != "run" {
+        return false;
+    }
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => break,
+            "-p" | "--project" => {
+                if !args.next().is_some_and(|path| path == workdir || path == ".") {
+                    return false;
+                }
+            }
+            "-a" | "--agent" | "--id" | "--backend" | "--sandbox-level" | "-P" | "--provider"
+            | "--profile" | "--rw" | "--ro" => {
+                if !args.next().is_some_and(|value| !value.starts_with('-')) {
+                    return false;
+                }
+            }
+            "--log" | "--no-log" | "--safe" => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn guard_path(host_home: &str) -> PathBuf {
+    Path::new(host_home).join(".local/share/lince/dashboard-launch-v1/lince-dashboard-guard")
+}
+
+fn host_pane_cwd(workdir: &str) -> PathBuf {
+    let path = Path::new(workdir);
+    // Zellij translates these WASI mount prefixes in command pane cwd. A
+    // root parent component leaves the OS path unchanged without matching a
+    // virtual prefix. Both guard roots/argv keep the original host spelling.
+    if ["/host", "/data", "/cache", "/tmp"].iter().any(|prefix| path.starts_with(prefix)) {
+        PathBuf::from(format!("/..{workdir}"))
+    } else {
+        path.into()
+    }
+}
+
+/// Shared construction boundary: the pane (including native rerun) always
+/// executes the guard, never a command authorized by a cached plugin result.
 fn spawn_inner(
     config: &DashboardConfig,
     next_id: &mut u32,
@@ -439,17 +492,14 @@ fn spawn_inner(
     agent_type: &str,
     provider: Option<String>,
     project_dir: String,
-    group: Option<String>,
+    dashboard_dir: &str,
+    guard: PathBuf,
     sandbox_level_override: Option<String>,
     sandbox_backend_override: Option<SandboxBackend>,
-) -> Result<AgentInfo, String> {
-    if agents.len() >= config.max_agents {
-        return Err(format!(
-            "Max agents reached ({}). Kill one or increase max_agents in config.",
-            config.max_agents
-        ));
-    }
-
+) -> Result<Launch, String> {
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(|_| "Cannot allocate a launch token".to_string())?;
+    let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     *next_id += 1;
     let base = agent_type_base_name(agent_type);
     let id = format!("{}-{}", base, next_id);
@@ -464,7 +514,7 @@ fn spawn_inner(
         if available.iter().any(|a| a == &p) { Some(p) } else { None }
     });
 
-    let args: Vec<String> = if let Some(type_config) = config.agent_types.get(agent_type) {
+    let (argv, runner_index) = if let Some(type_config) = config.agent_types.get(agent_type) {
         let mut expanded: Vec<String> = Vec::new();
 
         // For non-sandboxed agents, apply provider env vars via `env` command.
@@ -502,24 +552,6 @@ fn spawn_inner(
             }
         }
 
-        expanded.push(format!("LINCE_AGENT_ID={}", id));
-        expanded.push(format!("LINCE_STATUS_DIR={}", config.status_file_dir));
-        // Host wrapper owns credentials/lifetime; the original agent TUI remains
-        // the child process. The wrapper starts without communication unless its skill was enabled.
-        if !type_config.sandboxed
-            || backend_rides_agent_sandbox(sandbox_backend_override.as_ref().unwrap_or(&type_config.sandbox_backend)) {
-            expanded.extend(["lince-msg-host".into(), "run".into(), "--alias".into(), name.clone(),
-                "--agent".into(), base.into(), "--".into()]);
-        }
-        if matches!(base, "bob" | "codex") {
-            expanded.extend([format!("lince-{base}-startup"), "--".into()]);
-        }
-        // If agent doesn't have native hooks, wrap with lince-agent-wrapper
-        if !type_config.has_native_hooks {
-            expanded.push(AGENT_WRAPPER.to_string());
-            expanded.push(id.clone());
-            expanded.push(type_config.status_pipe_name.clone());
-        }
         // When `sandbox_level` is set, synthesize the command from
         // (agent_type, backend, level) instead of using the static template.
         // This is what enables the single-entry-per-agent model in
@@ -554,16 +586,9 @@ fn spawn_inner(
                 None
             })
         });
-        if let Some(argv) = synthesized {
-            expanded.extend(argv);
-        } else {
-            expanded.extend(expand_command_template(
-                &type_config.command,
-                &id,
-                &project_dir,
-                provider.as_deref(),
-            ));
-        }
+        let mut inner = synthesized.unwrap_or_else(|| {
+            expand_command_template(&type_config.command, &id, &project_dir, provider.as_deref())
+        });
         // For agents riding the agent-sandbox argv (bwrap and seatbelt), pass
         // the provider via -P flag so agent-sandbox can resolve the provider's
         // env vars internally. Nono agents already have `--profile` (nono's
@@ -572,12 +597,34 @@ fn spawn_inner(
         if type_config.sandboxed && backend_rides_agent_sandbox(effective_backend) {
             if let Some(ref p) = provider {
                 if !p.is_empty() {
-                    expanded.push("-P".to_string());
-                    expanded.push(p.clone());
+                    inner.push("-P".to_string());
+                    inner.push(p.clone());
                 }
             }
         }
-        expanded
+        // Classify the executable we built, not the configured badge. An
+        // arbitrary env prefix can redirect wrappers via PATH or HOME.
+        let managed = expanded.is_empty() && managed_runner(&inner, &project_dir);
+
+        expanded.push(format!("LINCE_AGENT_ID={}", id));
+        expanded.push(format!("LINCE_STATUS_DIR={}", config.status_file_dir));
+        // Host wrapper owns credentials/lifetime; the original TUI is its child.
+        if !type_config.sandboxed || backend_rides_agent_sandbox(effective_backend) {
+            expanded.extend(["lince-msg-host".into(), "run".into(), "--alias".into(), name.clone(),
+                "--agent".into(), base.into(), "--".into()]);
+        }
+        if matches!(base, "bob" | "codex") {
+            expanded.extend([format!("lince-{base}-startup"), "--".into()]);
+        }
+        if !type_config.has_native_hooks {
+            expanded.push(AGENT_WRAPPER.to_string());
+            expanded.push(id.clone());
+            expanded.push(type_config.status_pipe_name.clone());
+        }
+        // The index counts the original executable as well as the wrapper argv.
+        let index = managed.then(|| 1 + expanded.len());
+        expanded.extend(inner);
+        (expanded, index)
     } else {
         // Legacy fallback: use sandbox_command (backward compat when agent_types not loaded)
         let mut args: Vec<String> = vec![
@@ -593,25 +640,32 @@ fn spawn_inner(
         }
         args.push("-p".to_string());
         args.push(project_dir.clone());
-        args
+        let index = (config.sandbox_command == DEFAULT_SANDBOX_COMMAND).then_some(2);
+        (args, index)
     };
 
-    let command = CommandToRun {
-        path: PathBuf::from("/usr/bin/env"),
-        args,
-        cwd: Some(PathBuf::from(&project_dir)),
-    };
-
-    match config.agent_layout {
-        AgentLayout::Floating => {
-            open_command_pane_floating(command, Some(crate::pane_manager::agent_coordinates(None, config.agent_borderless)), BTreeMap::new());
-        }
-        AgentLayout::Tiled => {
-            // Tiled layout: agents are still floating panes, but hidden at spawn.
-            // When focused, they overlay the viewport pane (B) in the 3-pane layout.
-            open_command_pane_floating(command, Some(crate::pane_manager::agent_coordinates(config.viewport, config.agent_borderless)), BTreeMap::new());
-        }
+    let mut args = vec![
+        "launch".into(), "--token".into(), token.clone(),
+        "--dashboard-dir".into(), dashboard_dir.into(),
+        "--workdir".into(), project_dir.clone(),
+        "--route".into(), if runner_index.is_some() { "agent-sandbox" } else { "unmanaged" }.into(),
+    ];
+    if let Some(index) = runner_index {
+        args.extend(["--runner-index".into(), index.to_string()]);
     }
+    args.extend(["--".into(), "/usr/bin/env".into()]);
+    args.extend(argv);
+    // Zellij emits no rerun event when it cannot spawn the pane executable.
+    // Spawn the system shell and have it exec only the installed guard with
+    // literal arguments, so missing guard/interpreter is an observable exit.
+    let mut shell_args = vec!["-c".into(), "exec \"$@\"".into(), "lince-launch".into(),
+        guard.into_os_string().into_string().map_err(|_| "Invalid host guard path")?];
+    shell_args.extend(args);
+    let command = CommandToRun {
+        path: PathBuf::from("/bin/sh"),
+        args: shell_args,
+        cwd: Some(host_pane_cwd(&project_dir)),
+    };
 
     let started_at = now_secs();
 
@@ -628,32 +682,30 @@ fn spawn_inner(
         .and_then(|i| config.instance_icons.get(i).cloned())
         .unwrap_or_default();
 
-    Ok(AgentInfo {
+    let info = AgentInfo {
         id,
         name,
         agent_type: agent_type.to_string(),
         provider,
         project_dir,
-        // LINCE-118: `Starting` collapsed away — use `Unknown` until the
-        // first real hook event arrives. Pane reconciliation still keys off
-        // `pane_id.is_none()` (not on status) to claim the freshly spawned
-        // pane, so this preserves the existing matching flow.
+        // A guard receipt does not confirm agent startup.
         status: AgentStatus::Unknown,
         pane_id: None,
         started_at: if started_at > 0 { Some(started_at) } else { None },
         last_error: None,
         exit_code: None,
-        group,
+        group: None,
         last_polled_event: None,
         sandbox_level: resolved_sandbox_level,
         sandbox_backend: resolved_sandbox_backend,
         transcript_path: None,
         enforced: None,
         icon,
-    })
+    };
+    Ok(Launch { info, command, token })
 }
 
-/// Spawn a new agent with custom name, provider, project directory, and optional sandbox overrides.
+/// Prepare a guarded launch with custom name, provider, project directory, and optional sandbox overrides.
 ///
 /// `sandbox_level_override` / `sandbox_backend_override` are the runtime values selected in the
 /// wizard (or restored from saved state). When `None`, `spawn_inner` falls back to the
@@ -667,19 +719,26 @@ pub fn spawn_agent_custom(
     custom_provider: Option<String>,
     custom_project_dir: String,
     launch_dir: Option<&str>,
+    host_home: Option<&str>,
     sandbox_level_override: Option<String>,
     sandbox_backend_override: Option<SandboxBackend>,
-) -> Result<AgentInfo, String> {
+) -> Result<Launch, String> {
     let provider = match custom_provider {
         Some(ref p) if p.is_empty() => None,
         other => other,
     };
-    let project_dir = if custom_project_dir.is_empty() {
-        launch_dir.unwrap_or(".").to_string()
-    } else {
-        // The wizard UI may collapse $HOME to ~, but PathBuf treats ~ as literal.
-        crate::config::expand_tilde(&custom_project_dir)
+    let dashboard_dir = launch_dir.filter(|dir| Path::new(dir).is_absolute())
+        .ok_or("Dashboard launch directory unavailable; retry once it has been detected")?;
+    let home = host_home.filter(|dir| Path::new(dir).is_absolute())
+        .ok_or("Host launch guard unavailable: host HOME could not be determined")?;
+    let project = match custom_project_dir.as_str() {
+        "" => PathBuf::from(dashboard_dir),
+        "~" => PathBuf::from(home),
+        dir if dir.starts_with("~/") => Path::new(home).join(dir.trim_start_matches("~/").trim_start_matches('/')),
+        dir if dir.starts_with('~') => return Err("Project directory must use an absolute path or ~/".into()),
+        dir => Path::new(dashboard_dir).join(dir),
     };
+    let project_dir = project.into_os_string().into_string().map_err(|_| "Invalid project directory")?;
 
     spawn_inner(
         config,
@@ -689,7 +748,8 @@ pub fn spawn_agent_custom(
         agent_type,
         provider,
         project_dir,
-        None,
+        dashboard_dir,
+        guard_path(home),
         sandbox_level_override,
         sandbox_backend_override,
     )
@@ -704,12 +764,9 @@ pub fn stop_agent(agent: &AgentInfo) {
 
 /// Update agent pane tracking based on PaneManifest from a PaneUpdate event.
 /// Returns true if any agent state changed (to avoid unnecessary re-renders).
-/// Uses per-agent-type `pane_title_pattern` from config for pane matching.
 pub fn reconcile_panes(
-    agents: &mut Vec<AgentInfo>,
+    agents: &mut [AgentInfo],
     manifest: &PaneManifest,
-    _agent_layout: &AgentLayout,
-    agent_types: &HashMap<String, AgentTypeConfig>,
 ) -> bool {
     let mut changed = false;
 
@@ -725,17 +782,12 @@ pub fn reconcile_panes(
     use std::collections::HashSet;
 
     let all_pane_ids: HashSet<u32> = all_panes.iter().map(|p| p.id).collect();
-    let mut assigned_ids: HashSet<u32> = agents.iter().filter_map(|a| a.pane_id).collect();
-    // Both Floating and Tiled layouts spawn agents as floating panes.
-    // (In tiled mode, the floating pane overlays the viewport area on focus.)
-    let expect_floating = true;
-
     for agent in agents.iter_mut() {
         if let Some(pid) = agent.pane_id {
             if !all_pane_ids.contains(&pid) {
                 // A forwarded/CLI manifest can predate a newly opened pane.
                 // Confirm disappearance against the live screen before releasing
-                // its association, or another restoring agent could claim it.
+                // its association.
                 if get_pane_info(PaneId::Terminal(pid)).is_some() { continue; }
                 agent.status = AgentStatus::Stopped;
                 agent.pane_id = None;
@@ -747,53 +799,6 @@ pub fn reconcile_panes(
                     agent.last_error = pane.exit_status.filter(|&c| c != 0).map(|c| format!("Process exited with code {c}"));
                     agent.status = AgentStatus::Stopped;
                     changed = true;
-                }
-            }
-        } else if agent.pane_id.is_none() && !matches!(agent.status, AgentStatus::Stopped) {
-            // LINCE-120: discovery is driven by "no pane yet AND not given up",
-            // not by status. Post-discovery the agent stays `Unknown`; for
-            // agents with native hooks the runtime emits real events (e.g.
-            // `idle_prompt`) to advance state, and for agents without native
-            // hooks `Unknown` is the honest steady state.
-            //
-            // Resolve pane title patterns for this agent's type. For sandboxed
-            // agents the actual title varies by backend (agent-sandbox / nono /
-            // bash wrapper), so we accept any of: the TOML-configured pattern,
-            // "nono" (for nono backend), and the agent's base name (e.g. "claude"
-            // — the inner command Zellij ends up showing for some launchers).
-            // Unsandboxed agents only match the TOML pattern (usually the binary name).
-            let cfg = agent_types.get(&agent.agent_type);
-            let primary_pattern = cfg
-                .map(|c| c.pane_title_pattern.as_str())
-                .unwrap_or(DEFAULT_SANDBOX_COMMAND);
-            let base = agent_type_base_name(&agent.agent_type);
-            let sandboxed = cfg.map_or(true, |c| c.sandboxed);
-            let patterns: Vec<&str> = if sandboxed {
-                vec![primary_pattern, "nono", base]
-            } else {
-                vec![primary_pattern]
-            };
-            for pane in &all_panes {
-                if pane.is_floating == expect_floating
-                    && !pane.is_suppressed
-                    && !pane.exited
-                    && !assigned_ids.contains(&pane.id)
-                    && patterns.iter().any(|p| pane.title.contains(p))
-                {
-                    agent.pane_id = Some(pane.id);
-                    assigned_ids.insert(pane.id);
-                    // LINCE-120: do NOT auto-promote to WaitingForInput here.
-                    // Status stays `Unknown` until a real signal arrives
-                    // (hook events for native-hooks agents; permanently
-                    // `Unknown` for non-hook agents — the dashboard is
-                    // honest about not knowing the state).
-                    let title = pane_title(&agent.name, &agent.agent_type, agent_types, agent.sandbox_level.as_deref(), &agent.icon);
-                    rename_pane_with_id(PaneId::Terminal(pane.id), &title);
-                    if expect_floating {
-                        hide_pane_with_id(PaneId::Terminal(pane.id));
-                    }
-                    changed = true;
-                    break;
                 }
             }
         }
@@ -811,6 +816,43 @@ pub fn reconcile_panes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_managed_route_requires_the_literal_runner_and_aligned_project() {
+        for (argv, managed) in [
+            (&["agent-sandbox", "run", "-p", "/work", "--agent", "codex", "--", "-p", "/elsewhere"][..], true),
+            (&["agent-sandbox", "run"][..], true),
+            (&["agent-sandbox", "run", "--project", "/other"][..], false),
+            (&["agent-sandbox", "run", "--proje=/other"][..], false),
+            (&["agent-sandbox", "run", "--dry-run"][..], false),
+            (&["custom-wrapper", "agent-sandbox", "run"][..], false),
+        ] {
+            let argv: Vec<_> = argv.iter().map(|s| s.to_string()).collect();
+            assert_eq!(managed_runner(&argv, "/work"), managed, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn guarded_command_keeps_workdir_and_indexes_through_wrappers() {
+        let mut config = DashboardConfig::default();
+        config.agent_types = crate::config::embedded_agent_types().clone();
+        let launch = spawn_agent_custom(
+            &config, &mut 0, &[], "agent-sandbox run".into(), "codex", None, "~/my project".into(),
+            Some("/dashboard"), Some("/tmp/host home"), Some("normal".into()), Some(SandboxBackend::AgentSandbox),
+        ).unwrap();
+        let command = launch.command;
+        assert_eq!(command.path, PathBuf::from("/bin/sh"));
+        assert_eq!(&command.args[..4], ["-c", "exec \"$@\"", "lince-launch", guard_path("/tmp/host home").to_str().unwrap()]);
+        assert_eq!(command.cwd, Some(PathBuf::from("/../tmp/host home/my project")));
+        let args = &command.args[4..];
+        assert_eq!(&args[3..9], ["--dashboard-dir", "/dashboard", "--workdir", "/tmp/host home/my project", "--route", "agent-sandbox"]);
+        let index: usize = args[10].parse().unwrap();
+        let argv = &args[12..];
+        assert_eq!(argv[0], "/usr/bin/env");
+        assert!(argv[..index].iter().any(|arg| arg == "lince-codex-startup"));
+        assert_eq!(&argv[index..index + 4], ["agent-sandbox", "run", "-p", "/tmp/host home/my project"]);
+        assert!(!argv.iter().any(|arg| arg.contains(&launch.token)));
+    }
 
     // --- #237: Seatbelt spawns must ride the agent-sandbox argv ---
 

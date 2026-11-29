@@ -66,6 +66,49 @@ class TestMountMaskIntake(unittest.TestCase):
     def test_no_global_policy(self):
         self.assertEqual(mask.load_mount_mask_points(self.invocation, self.project), ())
 
+    def test_policy_stat_errors_are_not_treated_as_absence(self):
+        candidates = [(self.home / ".config/lince/lince.toml", "filesystem"),
+                      (self.home / ".agent-sandbox/config.toml", "sandbox")]
+        for root in (self.invocation, self.project):
+            candidates.extend(((root / ".lince/lince.toml", "filesystem"),
+                               (root / ".agent-sandbox/config.toml", "sandbox")))
+        real_lstat = Path.lstat
+        for path, section in candidates:
+            with self.subTest(path=path):
+                if path != self.home / ".agent-sandbox/config.toml":
+                    self.legacy('[sandbox]\nmask_mount_points = []\n')
+
+                def lstat(candidate):
+                    if candidate == path:
+                        raise PermissionError("fixture cannot inspect policy")
+                    return real_lstat(candidate)
+
+                # Model Python 3.14's boolean probes returning False on an
+                # OSError, independently of the Python running these tests.
+                with patch.object(Path, "exists", return_value=False), \
+                     patch.object(Path, "is_symlink", return_value=False), \
+                     patch.object(Path, "lstat", lstat):
+                    with self.assertRaises(mask.MountMaskError) as raised:
+                        mask.load_mount_mask_points(self.invocation, self.project)
+                self.assertIn(str(path), str(raised.exception))
+                self.assertIn(f"[{section}].mask_mount_points", str(raised.exception))
+                self.assertIsInstance(raised.exception.__cause__, PermissionError)
+
+    def test_dangling_or_non_directory_policy_parent_is_not_absence(self):
+        self.legacy()
+        config_dir = self.home / ".config"
+        for dangling in (True, False):
+            with self.subTest(dangling=dangling):
+                if dangling:
+                    config_dir.symlink_to(self.root / "nonexistent-config")
+                else:
+                    config_dir.write_text("not a directory")
+                try:
+                    with self.assertRaisesRegex(mask.MountMaskError, r"cannot inspect \[filesystem\].mask_mount_points"):
+                        mask.load_mount_mask_points(self.invocation, self.project)
+                finally:
+                    config_dir.unlink()
+
     def test_dangling_global_v2_symlink_blocks_legacy_fallback(self):
         self.legacy()
         path = self.home / ".config/lince/lince.toml"
@@ -206,6 +249,23 @@ class TestMountMaskIntake(unittest.TestCase):
         finally:
             path.unlink()
 
+    def test_home_legacy_redirect_is_checked_only_if_selected_globally(self):
+        v2_path = self.v2()
+        legacy_dir = self.home / ".agent-sandbox"
+        legacy_dir.symlink_to(self.root / "missing-legacy-dir", target_is_directory=True)
+        alias = self.root / "home-alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        roots = ((self.home, self.project), (self.invocation, alias))
+        for invocation, project in roots:
+            with self.subTest(invocation=invocation, project=project):
+                self.assertEqual(mask.load_mount_mask_points(invocation, project), (Path("/mount/new"),))
+        v2_path.unlink()
+        for invocation, project in roots:
+            with self.subTest(invocation=invocation, project=project):
+                with self.assertRaises(mask.MountMaskError) as raised:
+                    mask.load_mount_mask_points(invocation, project)
+                self.assertIn(str(legacy_dir / "config.toml"), str(raised.exception))
+
     def test_home_local_v2_address_is_not_global_v2_address(self):
         self.legacy()
         self.v2()
@@ -245,11 +305,11 @@ class TestMountMaskValidation(unittest.TestCase):
             return str(path).replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011")
 
         data = "".join(f"36 25 0:31 / {escape(point)} rw - tmpfs tmpfs rw\n" for point in points)
-        return patch.object(mask.Path, "read_text", return_value=data)
+        return patch.object(mask.Path, "read_bytes", return_value=data.encode())
 
     def test_empty_list_does_not_inspect_mounts_or_warn(self):
         output = io.StringIO()
-        with patch.object(mask.Path, "read_text", side_effect=AssertionError("mountinfo read")):
+        with patch.object(mask.Path, "read_bytes", side_effect=AssertionError("mountinfo read")):
             with redirect_stderr(output):
                 self.assertEqual(mask.validate_mount_mask_points(()), ())
         self.assertEqual(output.getvalue(), "")
@@ -304,6 +364,39 @@ class TestMountMaskValidation(unittest.TestCase):
         self.assertIn(str(unmounted), warning)
         self.assertNotIn("volume absent", warning)
 
+    def test_dashboard_summary_uses_the_validated_snapshot_without_rechecking(self):
+        unmounted = self.point / "child"
+        unmounted.mkdir()
+        alternate_spelling = Path("/" + str(self.point) + "/./")
+        with patch.object(mask, "_mounted_points", side_effect=[{self.point}]) as mounts:
+            decision = mask.inspect_mount_mask_points((unmounted, alternate_spelling))
+            self.assertEqual(decision.points, (self.point, unmounted))
+            summary = mask.dashboard_mount_summary(decision, self.root, [])
+        mounts.assert_called_once_with()
+        self.assertIn(f"  {str(self.point)!r} (mounted at launch)", summary.splitlines())
+        self.assertIn(f"  {str(unmounted)!r} (not mounted at launch)", summary.splitlines())
+        self.assertIn(f"Workdir: {str(self.root)!r} (writable bind; not inside a mask)", summary)
+        self.assertNotIn("re-exposed", summary)
+
+    def test_dashboard_workdir_equal_to_mask_reports_the_writable_exception(self):
+        decision = mask.MountMaskDecision((self.point,), frozenset())
+        normal = mask.dashboard_mount_summary(decision, self.point, [])
+        self.assertIn(f"Workdir: {str(self.point)!r} (writable, re-exposed at a mask point)", normal)
+        overridden = mask.dashboard_mount_summary(decision, self.point, ["raw_bwrap_args"])
+        self.assertIn(f"Workdir: {str(self.point)!r} (requested writable bind at a mask point)", overridden)
+        self.assertIn("paths requested for masking", overridden)
+        self.assertNotIn("re-exposed", overridden)
+
+    def test_dashboard_summary_quotes_controls_and_percent_in_paths(self):
+        point = self.point / "mask %s\t\n\x1b\x9b\u202e"
+        workdir = point / "project %n\r\x07"
+        decision = mask.MountMaskDecision((point,), frozenset({point}))
+        summary = mask.dashboard_mount_summary(decision, workdir, [])
+        self.assertIn(r"mask %s\t\n\x1b\x9b\u202e' (not mounted at launch)", summary)
+        self.assertIn(r"project %n\r\x07' (writable, re-exposed beneath a mask)", summary)
+        self.assertEqual(len(summary.splitlines()), 4)
+        self.assertTrue(all(char.isprintable() or char == "\n" for char in summary))
+
     def test_decodes_escaped_mountpoint_in_mountinfo(self):
         for name in ("space dir", "tab\tdir", "back\\slash"):
             with self.subTest(name=name):
@@ -314,6 +407,19 @@ class TestMountMaskValidation(unittest.TestCase):
                     with redirect_stderr(output):
                         self.assertEqual(mask.validate_mount_mask_points((point,)), (point,))
                 self.assertEqual(output.getvalue(), "")
+
+    def test_mountinfo_preserves_literal_whitespace_inside_names(self):
+        points = tuple(self.root / f"a{char}b" for char in ("\u00a0", "\u0085", "\u2028", "\u2029", "\r", "\n"))
+        for point in points:
+            point.mkdir()
+        mountinfo = self.root / "mountinfo"
+        escaped = (str(point).replace("\n", r"\012") for point in points)
+        lines = [f"36 25 0:31 / {name} rw - tmpfs tmpfs rw\n" for name in escaped]
+        mountinfo.write_bytes("".join(lines).encode())
+        with patch.object(mask, "_MOUNTINFO", mountinfo):
+            decision = mask.inspect_mount_mask_points(points)
+        self.assertEqual(set(decision.points), set(points))
+        self.assertEqual(decision.unmounted, frozenset())
 
     def test_validation_never_resolves_symlinks(self):
         with patch.object(mask.Path, "resolve", side_effect=AssertionError("resolve called")):
@@ -333,7 +439,7 @@ class TestMountMaskValidation(unittest.TestCase):
                     self.assertEqual(mask.validate_mount_mask_points(paths), (self.point, child))
 
     def test_unavailable_mountinfo_is_an_explicit_error(self):
-        with patch.object(mask.Path, "read_text", side_effect=OSError("permission denied")):
+        with patch.object(mask.Path, "read_bytes", side_effect=OSError("permission denied")):
             with self.assertRaisesRegex(mask.MountMaskError, "mountinfo.*permission denied"):
                 mask.validate_mount_mask_points((self.point,))
 
@@ -438,6 +544,48 @@ class TestMountMaskPlanning(unittest.TestCase):
                           return_value=["--ro-bind", str(self.point), str(self.point)]):
             with self.assertRaisesRegex(mask.MountMaskError, "volume"):
                 self.build(mask_mount_points=(self.point,))
+
+    def test_only_opted_in_dashboard_refuses_workdir_shadowed_by_messaging(self):
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        unrelated_mask = self.root / "other-volume"
+        unrelated_mask.mkdir()
+        for shadow in (self.project, self.project.parent):
+            with self.subTest(shadow=shadow), patch.dict(os.environ, HOME=str(self.root)), patch.object(
+                    self.sandbox, "messaging_bwrap_args", return_value=["--tmpfs", str(shadow)]):
+                self.build(mask_mount_points=(unrelated_mask,))  # Direct policy is unchanged.
+                self.build(dashboard_receipt_dir=receipts)  # No-list route is unchanged.
+                for raw in (None, ["--setenv", "LINCE_TEST_CUSTOM", "set"]):
+                    with self.assertRaisesRegex(mask.MountMaskError, "generated bwrap mount shadows the workdir"):
+                        self.build(mask_mount_points=(unrelated_mask,), dashboard_receipt_dir=receipts,
+                                   raw_bwrap_args=raw)
+
+    def test_opted_in_dashboard_allows_runtime_overlay_inside_workdir(self):
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        with patch.dict(os.environ, HOME=str(self.root)), patch.object(
+                self.sandbox, "messaging_bwrap_args", return_value=["--tmpfs", str(self.project / "private")]):
+            self.build(mask_mount_points=(self.point,), dashboard_receipt_dir=receipts)
+
+    def test_dashboard_workdir_restore_requires_a_canonical_destination(self):
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        unrelated_mask = self.root / "other-volume"
+        unrelated_mask.mkdir()
+        aliases = self.root / "aliases"
+        aliases.mkdir()
+        alias = aliases / "workdir"
+        alias.symlink_to(self.project, target_is_directory=True)
+
+        shadowed = ["--tmpfs", str(aliases), "--tmpfs", str(self.project.parent)]
+        for target, restores in ((str(alias), False), (f"{self.project.parent}/./{self.project.name}", True)):
+            with self.subTest(target=target), patch.dict(os.environ, HOME=str(self.root)), patch.object(
+                    self.sandbox, "messaging_bwrap_args", return_value=shadowed + ["--bind", target, target]):
+                if restores:
+                    self.build(mask_mount_points=(unrelated_mask,), dashboard_receipt_dir=receipts)
+                else:
+                    with self.assertRaisesRegex(mask.MountMaskError, "generated bwrap mount shadows the workdir"):
+                        self.build(mask_mount_points=(unrelated_mask,), dashboard_receipt_dir=receipts)
 
     def test_later_bind_through_symlinked_source_is_rejected(self):
         sibling = self.point / "hidden"

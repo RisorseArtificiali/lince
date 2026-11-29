@@ -36,23 +36,22 @@ from socketserver import ThreadingTCPServer
 from urllib.parse import urlparse
 
 try:
-    from mount_masking import (MountMaskError, check_mount_exposures, check_required_executables,
-                               load_mount_mask_points,
-                               mask_mount_args, validate_mount_mask_points)
+    import mount_masking as _mount_masking
 except ModuleNotFoundError as exc:
     if exc.name != "mount_masking":
         raise
     # SourceFileLoader does not add this script's directory to sys.path.
     # Load the shipped sibling by file path for direct-import integrations.
     spec = importlib.util.spec_from_file_location("mount_masking", Path(__file__).with_name("mount_masking.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    MountMaskError = module.MountMaskError
-    check_mount_exposures = module.check_mount_exposures
-    check_required_executables = module.check_required_executables
-    load_mount_mask_points = module.load_mount_mask_points
-    mask_mount_args = module.mask_mount_args
-    validate_mount_mask_points = module.validate_mount_mask_points
+    _mount_masking = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(_mount_masking)
+
+MountMaskError = _mount_masking.MountMaskError
+check_mount_exposures = _mount_masking.check_mount_exposures
+check_required_executables = _mount_masking.check_required_executables
+load_mount_mask_points = _mount_masking.load_mount_mask_points
+mask_mount_args = _mount_masking.mask_mount_args
+validate_mount_mask_points = _mount_masking.validate_mount_mask_points
 
 try:
     import tomllib
@@ -1835,7 +1834,7 @@ def detect_backends() -> dict[str, str]:
     return backends
 
 
-def resolve_backend(config: dict) -> str:
+def resolve_backend(config: dict, *, backends: dict[str, str] | None = None) -> str:
     """Determine which sandbox backend to use.
 
     Returns "agent-sandbox", "nono", or "seatbelt".
@@ -1845,7 +1844,8 @@ def resolve_backend(config: dict) -> str:
     lince-dashboard/plugin/src/sandbox_backend.rs DetectedBackends::resolve().
     """
     backend_setting = config.get("sandbox", {}).get("backend", "auto")
-    backends = detect_backends()
+    if backends is None:
+        backends = detect_backends()
 
     if backend_setting == "auto":
         is_linux = sys.platform.startswith("linux")
@@ -3133,6 +3133,61 @@ def x11_bwrap_args(config: dict) -> list[str]:
     return args
 
 
+class DashboardLaunchProtectionError(MountMaskError):
+    """The receipt or guard cannot be protected, even without a masking policy."""
+
+
+def _dashboard_directory_mounts(directory: Path, project: Path, masks: tuple[Path, ...], label: str
+                               ) -> tuple[tuple[Path, ...], Path | None]:
+    """Keep one dashboard directory and its path entries out of a writable project."""
+    try:
+        resolved = directory.resolve(strict=True)
+        home = Path.home()
+        conventional = home.resolve(strict=True) / directory.relative_to(home)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DashboardLaunchProtectionError(f"cannot resolve dashboard launch {label} directory {directory}: {exc}") from exc
+    if project.is_relative_to(resolved):
+        raise DashboardLaunchProtectionError(f"project {project} is inside the private dashboard launch {label} directory")
+    if ((directory.is_relative_to(project) and directory != resolved)
+            or (resolved != conventional
+                and (conventional.is_relative_to(project) or resolved.is_relative_to(project)))):
+        raise DashboardLaunchProtectionError(
+            f"dashboard launch {label} path {directory} has a symlink redirect overlapping the project")
+    if not resolved.is_relative_to(project):
+        return (), None
+
+    # A Phase 1 mask strictly inside the project can already hide the directory.
+    # Only pin the path up to that first mask to avoid re-exposing it.
+    cover = next((point for point in masks if point != project and point.is_relative_to(project)
+                  and resolved.is_relative_to(point)), None)
+    pins = tuple(parent for parent in reversed((cover or resolved).parents)
+                 if parent != project and parent.is_relative_to(project))
+    return pins, None if cover is not None else resolved
+
+
+def _dashboard_project_mounts(receipt_dir: Path, project: Path, masks: tuple[Path, ...]
+                              ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    bundle_dir = Path.home() / ".local/share/lince/dashboard-launch-v1"
+    directories = [(receipt_dir, "receipt")]
+    try:
+        bundle_dir.lstat()
+    except FileNotFoundError:
+        pass  # Source-checkout launches may not have an installed helper.
+    except OSError as exc:
+        raise DashboardLaunchProtectionError(f"cannot inspect dashboard launch guard bundle {bundle_dir}: {exc}") from exc
+    else:
+        directories.append((bundle_dir, "guard bundle"))
+
+    pins: set[Path] = set()
+    overlays: set[Path] = set()
+    for directory, label in directories:
+        ancestors, overlay = _dashboard_directory_mounts(directory, project, masks, label)
+        pins.update(ancestors)
+        if overlay is not None:
+            overlays.add(overlay)
+    return tuple(sorted(pins, key=lambda path: (len(path.parts), path))), tuple(sorted(overlays))
+
+
 def build_bwrap_cmd(config: dict, project_dir: Path,
                     agent_extra_args: list[str],
                     log_file: Path | None = None,
@@ -3147,7 +3202,8 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
                     scratch_binds: list[tuple[str, str]] | None = None,
                     landlock: dict | None = None,
                     raw_bwrap_args: list[str] | None = None,
-                    mask_mount_points: tuple[Path, ...] = ()) -> list[str]:
+                    mask_mount_points: tuple[Path, ...] = (),
+                    *, bwrap_executable: str = "bwrap", dashboard_receipt_dir: Path | None = None) -> list[str]:
     home = str(Path.home())
     home_p = Path.home()
     sandbox = config.get("sandbox", {})
@@ -3155,6 +3211,9 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
     env_conf = config.get("env", {})
     sec = config.get("security", {})
     agent_cfg = agent_config or resolve_agent_config(config, agent_name)
+    project = project_dir.resolve()
+    project_pins, protected_overlays = ((), ()) if dashboard_receipt_dir is None else _dashboard_project_mounts(
+        dashboard_receipt_dir, project, mask_mount_points)
 
     # Resolve provider env-var bundle (CLI param is still called ``profile``
     # for back-compat with the shared bwrap builder signature).
@@ -3168,7 +3227,7 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
             sys.exit(1)
         prof = providers[profile]
 
-    cmd: list[str] = ["bwrap"]
+    cmd: list[str] = [bwrap_executable]
 
     # --- 1. Whole FS read-only -----------------------------------------------
     cmd += ["--ro-bind", "/", "/"]
@@ -3252,9 +3311,11 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
         cmd += ["--bind", scratch_path, target]
 
     # --- 6. Project directory (read-write) — AFTER ro mounts so it wins ------
-    project = str(project_dir.resolve())
     if not mask_mount_points:
-        cmd += ["--bind", project, project]
+        if project_pins:
+            cmd += _mount_masking.project_bind_args(project, project_pins)
+        else:
+            cmd += ["--bind", str(project), str(project)]
 
     # --- 7. Claude config (read-write) ----------------------------------------
     # If `.claude` or `.claude.json` are scratched (paranoid via
@@ -3382,7 +3443,10 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
         cmd += ["--bind", str(lince_lab_sock), str(lince_lab_sock)]
 
     if mask_mount_points:
-        cmd += mask_mount_args(mask_mount_points, project_dir)
+        if project_pins:
+            cmd += mask_mount_args(mask_mount_points, project, project_pins=project_pins)
+        else:
+            cmd += mask_mount_args(mask_mount_points, project)
 
     # --- 11. Security options ------------------------------------------------
     if sec.get("unshare_pid", True):
@@ -3556,6 +3620,12 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
             cmd[-1:-1] = opts
         else:
             cmd += opts
+    # Hide the host receipts and their installed reader after generated binds.
+    # Pins above keep the writable project from renaming their ancestors.
+    for overlay in protected_overlays:
+        cmd[-1:-1] = ["--tmpfs", str(overlay)]
+
+    if landlock is not None:
         shim: list[str] = [sys.executable, LANDLOCK_SHIM_MOUNT, "__landlock-exec"]
         for target in bwrap_rw_targets(cmd):
             shim += ["--rw", target]
@@ -3596,13 +3666,18 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
         # every generated option, including late messaging and Landlock mounts.
         generated = (cmd[:raw_at] + cmd[raw_at + len(raw_bwrap_args):]
                      if raw_bwrap_args else cmd)
-        check_mount_exposures(generated, mask_mount_points, project_dir)
+        if dashboard_receipt_dir is not None:
+            check_mount_exposures(generated, mask_mount_points, project,
+                                  project_pins=project_pins, protected_overlays=protected_overlays,
+                                  require_workdir_bind=True)
+        else:
+            check_mount_exposures(generated, mask_mount_points, project)
         required = [agent_cfg["command"]]
         if landlock is not None:
             required.append(sys.executable)
         if log_file:
             required.append(script_bin or "bash")
-        check_required_executables(generated, mask_mount_points, project_dir, tuple(required))
+        check_required_executables(generated, mask_mount_points, project, tuple(required))
 
     return cmd
 
@@ -4701,7 +4776,14 @@ def _sandbox_wait(proc: subprocess.Popen, graceful_interrupt: bool,
             continue
 
 
-def cmd_run(args, agent_extra: list[str]) -> None:
+def cmd_run(args, agent_extra: list[str], *, dashboard_dir: Path | None = None,
+            dashboard_launch: "_mount_masking.DashboardLaunchResult | None" = None) -> None:
+    if dashboard_dir is not None:
+        project_dir = Path(args.project).resolve()
+        if not project_dir.is_dir():
+            raise ValueError(f"not a project directory: {project_dir}")
+        requested_masks = load_mount_mask_points(dashboard_dir, project_dir)
+
     config, config_path = load_config()
 
     # Apply sandbox-policy fragment if --sandbox-level was passed. Levels are
@@ -4742,24 +4824,35 @@ def cmd_run(args, agent_extra: list[str]) -> None:
     if getattr(args, "backend", None):
         config.setdefault("sandbox", {})["backend"] = args.backend
 
-    project_dir = Path(args.project).resolve()
-    if not project_dir.is_dir():
-        print(f"Error: not a directory: {project_dir}", file=sys.stderr)
-        sys.exit(1)
+    def require_mask_backend(paths: tuple[Path, ...], backend: str) -> None:
+        if paths and backend != "agent-sandbox":
+            raise MountMaskError(f"mask_mount_points requires the agent-sandbox (bwrap) backend; "
+                                 f"selected backend is '{backend}'. Choose --backend agent-sandbox or clear the list.")
 
-    try:
-        mask_mount_points = validate_mount_mask_points(
-            load_mount_mask_points(Path.cwd(), project_dir))
-    except MountMaskError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    backend = resolve_backend(config)
-    if mask_mount_points and backend != "agent-sandbox":
-        print(f"Error: mask_mount_points requires the agent-sandbox (bwrap) backend; "
-              f"selected backend is '{backend}'. Choose --backend agent-sandbox or clear the list.",
-              file=sys.stderr)
-        sys.exit(1)
+    bwrap_executable = "bwrap"
+    dashboard_masks = None
+    if dashboard_dir is not None:
+        backends = detect_backends()
+        backend = resolve_backend(config, backends=backends)
+        require_mask_backend(requested_masks, backend)
+        if backend == "agent-sandbox":
+            # Popen (and the paranoid wrapper) run from the selected project,
+            # which need not match the cwd where the backend was detected.
+            bwrap_executable = str(Path.cwd() / backends[backend])
+        dashboard_masks = _mount_masking.inspect_mount_mask_points(requested_masks)
+        mask_mount_points = dashboard_masks.points
+    else:
+        project_dir = Path(args.project).resolve()
+        if not project_dir.is_dir():
+            print(f"Error: not a directory: {project_dir}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            mask_mount_points = validate_mount_mask_points(load_mount_mask_points(Path.cwd(), project_dir))
+            backend = resolve_backend(config)
+            require_mask_backend(mask_mount_points, backend)
+        except MountMaskError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
 
     # Resolve agent configuration
     agent_name = args.agent
@@ -4929,6 +5022,8 @@ def cmd_run(args, agent_extra: list[str]) -> None:
             )
 
         try:
+            if dashboard_launch is not None:
+                dashboard_launch.accept()
             proc = subprocess.Popen(cmd, cwd=str(project_dir),
                                     start_new_session=True)
             sandbox_signals["proc"] = proc
@@ -5226,6 +5321,8 @@ def cmd_run(args, agent_extra: list[str]) -> None:
         write_policy_record(args.id, sb_record)
 
         try:
+            if dashboard_launch is not None:
+                dashboard_launch.accept()
             proc = subprocess.Popen(cmd, cwd=str(project_dir),
                                     start_new_session=True)
             sandbox_signals["proc"] = proc
@@ -5525,6 +5622,7 @@ def cmd_run(args, agent_extra: list[str]) -> None:
 
     # [experimental] escape hatches (#210) — read from the user policy file.
     experimental = load_experimental_overrides(agent_name)
+    raw_overrides = [key for key in experimental["active"] if key.startswith("raw_bwrap_args")]
 
     # Build command
     try:
@@ -5537,10 +5635,14 @@ def cmd_run(args, agent_extra: list[str]) -> None:
                               scratch_binds=scratch_binds or None,
                               landlock=landlock,
                               raw_bwrap_args=experimental["raw_bwrap_args"] or None,
-                              mask_mount_points=mask_mount_points)
+                              mask_mount_points=mask_mount_points,
+                              bwrap_executable=bwrap_executable,
+                              dashboard_receipt_dir=dashboard_launch.directory if dashboard_launch else None)
     except MountMaskError as exc:
         if proxy:
             proxy.stop()
+        if dashboard_launch is not None:
+            raise
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -5628,7 +5730,7 @@ def cmd_run(args, agent_extra: list[str]) -> None:
     claude_scratched = any(
         target == str(Path.home() / ".claude") for _, target in scratch_binds
     )
-    print_experimental_banner(experimental["active"])
+    print_experimental_banner(raw_overrides)
     print("agent-sandbox")
     print(f"  config      {config_path}")
     print(f"  backend     agent-sandbox (bubblewrap)")
@@ -5645,8 +5747,11 @@ def cmd_run(args, agent_extra: list[str]) -> None:
             cc_dir = expand(config.get("claude", {}).get("config_dir",
                             "~/.agent-sandbox/claude-config"))
             print(f"  agent-cfg   {cc_dir} (isolated copy)")
-    print(f"  project     {project_dir}")
-    print(f"  filesystem  read-only root, writable project dir")
+    if dashboard_masks is not None and mask_mount_points:
+        print(_mount_masking.dashboard_mount_summary(dashboard_masks, project_dir, raw_overrides))
+    else:
+        print(f"  project     {project_dir}")
+        print("  filesystem  read-only root, writable project dir")
     if config.get("sandbox", {}).get("expose_gpu", True):
         print(f"  gpu         exposed (/dev/nvidia*, /dev/dri) — #280 opt-in")
     print(f"  network     enabled")
@@ -5693,7 +5798,7 @@ def cmd_run(args, agent_extra: list[str]) -> None:
     # Auto-snapshot before launch
     _auto_snapshot(config, project_dir, agent_name)
 
-    print()
+    print(flush=dashboard_masks is not None and bool(mask_mount_points))
 
     # Effective-policy record (#221): bwrap applies mount + (optionally) net
     # namespaces before exec'ing the agent; both are kernel-inherited by
@@ -5755,12 +5860,14 @@ def cmd_run(args, agent_extra: list[str]) -> None:
         helper_digest=helper_digest,
         bwrap_args_digest=_argv_digest(cmd),
         degraded_reason=bwrap_net_degraded,
-        experimental=experimental["active"],
+        experimental=raw_overrides,
     )
     enforce_paranoid_fail_closed(sandbox_level, bwrap_record)
     write_policy_record(args.id, bwrap_record)
 
     try:
+        if dashboard_launch is not None:
+            dashboard_launch.accept()
         proc = subprocess.Popen(cmd, cwd=str(project_dir),
                                 start_new_session=True)
         sandbox_signals["proc"] = proc
@@ -5783,6 +5890,48 @@ def cmd_run(args, agent_extra: list[str]) -> None:
             proxy.stop()
         for scratch_path in scratch_cleanup_dirs:
             shutil.rmtree(scratch_path, ignore_errors=True)
+
+
+def dispatch_run(args, agent_extra: list[str]) -> None:
+    tokens = getattr(args, "dashboard_launch_token", None)
+    roots = getattr(args, "dashboard_launch_dir", None)
+    if tokens is None and roots is None:
+        cmd_run(args, agent_extra)
+        return
+    if not tokens:
+        sys.exit("Error: --dashboard-launch-dir requires --dashboard-launch-token")
+
+    # Without the guard's marker no receipt location is trusted. In particular
+    # do not infer it from a HOME that could have changed in the wrapper chain.
+    marker = os.environ.get(_mount_masking.DASHBOARD_HOST_HOME)
+    if not marker:
+        sys.exit("Error: missing dashboard launch host context; launch through lince-dashboard-guard")
+    try:
+        host_home = Path(marker)
+        result = _mount_masking.DashboardLaunchResult(tokens[0], host_home)
+        result.reset()
+    except (ValueError, OSError, RuntimeError) as exc:
+        sys.exit(f"Error: cannot initialize dashboard launch result: {exc}")
+
+    try:
+        if len(tokens) != 1 or not roots or len(roots) != 1:
+            raise ValueError("dashboard launch requires exactly one --dashboard-launch-dir and --dashboard-launch-token")
+        if Path.home() != host_home:
+            raise ValueError("dashboard runner HOME differs from the host HOME")
+        if not roots[0].is_absolute() or not roots[0].is_dir():
+            raise ValueError(f"dashboard launch requires an absolute existing directory: {roots[0]}")
+        if args.dry_run:
+            raise ValueError("--dry-run is not a dashboard launch")
+        cmd_run(args, agent_extra, dashboard_dir=roots[0], dashboard_launch=result)
+    except (ValueError, OSError, RuntimeError) as exc:
+        if result.accepted:
+            raise
+        policy_error = isinstance(exc, MountMaskError) and not isinstance(exc, DashboardLaunchProtectionError)
+        sys.exit(result.reject(str(exc), reason_kind="mount_policy" if policy_error else None))
+    except SystemExit as exc:
+        if result.accepted:
+            raise
+        sys.exit(result.reject(f"agent-sandbox stopped before launch (exit {exc.code}); see the pane for details"))
 
 
 def cmd_diff(args) -> None:
@@ -8246,11 +8395,25 @@ def cmd_learn(args) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    if sys.argv[1:] == ["--dashboard-launch-protocol"]:
+        print(_mount_masking.DASHBOARD_LAUNCH_PROTOCOL)
+        return
     # Internal launcher shim (#222) — dispatched before argparse because its
     # argv contains a free-form `--`-separated agent command.
     if len(sys.argv) > 1 and sys.argv[1] == "__landlock-exec":
         sys.exit(cmd_landlock_exec(sys.argv[2:]))
     _check_migration()
+
+    # Split argv on '--' so extra args go to the agent.
+    argv = sys.argv[1:]
+    if "--" in argv:
+        sep = argv.index("--")
+        our_argv = argv[:sep]
+        agent_extra = argv[sep + 1:]
+    else:
+        our_argv = argv
+        agent_extra = []
+
     parser = argparse.ArgumentParser(
         prog="agent-sandbox",
         description="Secure bubblewrap sandbox for AI coding agents.",
@@ -8266,6 +8429,10 @@ def main() -> None:
 
     # run
     p_run = sub.add_parser("run", help="Run an agent inside the sandbox")
+    if any(arg.partition("=")[0] in ("--dashboard-launch-dir", "--dashboard-launch-token") for arg in our_argv):
+        # Do not reserve new abbreviations in ordinary direct run passthrough.
+        p_run.add_argument("--dashboard-launch-dir", type=Path, action="append", help=argparse.SUPPRESS)
+        p_run.add_argument("--dashboard-launch-token", action="append", help=argparse.SUPPRESS)
     p_run.add_argument("-p", "--project", default=".",
                        help="Project directory (default: cwd)")
     p_run.add_argument("--backend", default=None,
@@ -8542,16 +8709,6 @@ def main() -> None:
         help="Sync a specific agent only (default: all agents)",
     )
 
-    # ---- Split argv on '--' so extra args go to the agent -------------------
-    argv = sys.argv[1:]
-    if "--" in argv:
-        sep = argv.index("--")
-        our_argv = argv[:sep]
-        agent_extra = argv[sep + 1:]
-    else:
-        our_argv = argv
-        agent_extra = []
-
     args, unknown = parser.parse_known_args(our_argv)
 
     if args.command is None:
@@ -8566,7 +8723,7 @@ def main() -> None:
 
     dispatch = {
         "init": lambda: cmd_init(args),
-        "run": lambda: cmd_run(args, agent_extra),
+        "run": lambda: dispatch_run(args, agent_extra),
         "diff": lambda: cmd_diff(args),
         "merge": lambda: cmd_merge(args),
         "status": lambda: cmd_status(args),

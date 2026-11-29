@@ -255,6 +255,52 @@ passthrough = ["ZELLIJ", "ZELLIJ_SESSION_NAME", "LINCE_AGENT_ID"]
 
 Agent-specific environment variables (e.g. `OPENAI_API_KEY` for Codex) are set via the `env_vars` field in the agent type configuration and passed through automatically.
 
+### Opt-in mount-point masking (Linux bwrap)
+
+The read-only root still lets agents see other mounted volumes by default. To
+mask specific directories, use their absolute, non-symlink paths in the global
+Config v2 file `~/.config/lince/lince.toml`:
+
+```toml
+version = "2.0"
+[filesystem]
+mask_mount_points = ["/run/media/user/WorkDrive"]
+```
+
+If global Config v2 does not exist, use `[sandbox].mask_mount_points` in
+`~/.agent-sandbox/config.toml` instead. If v2 exists, its list wins even when
+empty or absent; invalid v2 mask policy does not fall back to legacy. The list
+is **global-only**: defining it in either local config format in the dashboard
+directory or the agent workdir causes a refusal, even for `[]`. A valid empty
+or absent list leaves masking off.
+
+The policy is read on each start (wizard, quick launch, restore, or pane rerun).
+Restart running agents to pick up edits; their existing mount view does not
+change. With a nonempty list, the runner pane's startup summary lists the
+configured paths, identifies which were not mounted at launch, and names the
+workdir. The generated Bubblewrap plan overlays configured paths with ephemeral
+tmpfs and keeps a writable host bind for the workdir, re-exposing it if it is
+at or beneath a mask. An opted-in start refuses if a generated runtime mount
+would shadow the entire workdir, for example under private messaging state.
+With active experimental `raw_bwrap_args`, the summary reports the override
+keys; both masking and the writable workdir bind are **requested**, since raw
+options can change the filesystem view.
+It is a startup plan, not proof of the agent's eventual filesystem view. See
+the [security model](sandbox/security-model.md#opt-in-mount-point-visibility-linux-bwrap)
+for limits on aliases, explicit binds, and later host mounts.
+
+With opt-in, incompatible routes refuse rather than start without masking:
+this includes None, unmanaged commands, and effective Nono or Seatbelt
+backends. Seatbelt support for masking is tracked in [#399](https://github.com/RisorseArtificiali/lince/issues/399).
+Look for the refusal in the dashboard footer or, when the sidebar is hidden,
+use **Alt+d → Agents** for the reason behind the attention-bar notice. The guard/runner also writes
+a diagnostic to the launch pane. Update the dashboard (including its host launch
+guard) and `agent-sandbox` together and open a fresh dashboard session. An older
+runner without the matching launch protocol cannot start an opted-in agent
+through the updated dashboard; with valid empty policy, the installed guard
+can use the original route. Older dashboards without the guard do not perform
+this check.
+
 ## Troubleshooting
 
 ### Clipboard in dashboard panes

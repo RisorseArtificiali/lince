@@ -178,13 +178,13 @@ block_git_push = false   # allow git push in this project only
 
 Lists (e.g. `extra_rw`, `allow_domains`) are **appended**, not replaced, so project-specific paths or domains accumulate on top of the global ones. See [Project-local config overrides](https://lince.sh/documentation/#/sandbox/sandbox-levels#project-local-config-overrides) in the sandbox-levels docs for more examples.
 
-## Opt-in mount-point masking (direct launches)
+## Opt-in mount-point masking (Linux bwrap)
 
 By default, bwrap's read-only root still shows other mounted volumes. For
-**direct** `agent-sandbox run` and `agent-sandbox learn` launches, you can mask
-specific mount-point directories with a global list. Put the real mount path,
-not a symlink to it (for example, configure `/run/media/alessio/Dati`, not
-`/dati`):
+direct `agent-sandbox run` and `agent-sandbox learn`, and for managed dashboard
+bwrap launches, you can mask specific directories with a global list. Use the
+real mount path, not a symlink to it (for example, configure
+`/run/media/alessio/Dati`, not `/dati`):
 
 ```toml
 # ~/.config/lince/lince.toml (Config v2)
@@ -200,23 +200,28 @@ Or use the legacy global `~/.agent-sandbox/config.toml`:
 mask_mount_points = ["/run/media/alessio/Dati"]
 ```
 
-The list is **global-only**; a definition in either project-local config format
-is an error, even if empty. When a global Config v2 file exists, its list takes
-precedence over legacy, including `[]`. Malformed v2 TOML, a missing or
-unsupported v2 version, or an invalid `[filesystem].mask_mount_points` list
-or path fails without falling back to legacy. The mount-mask loader does not
+The list is **global-only**; a definition in either local config format at the
+launch directory or the workdir is an error, even if empty. When a global Config
+v2 file exists, its list takes precedence over legacy, even if empty or absent.
+Malformed v2 TOML, a missing or unsupported v2 version, or an invalid
+`[filesystem].mask_mount_points` list or path fails without falling back to
+legacy. The mount-mask loader does not
 fully validate unrelated v2 settings; other runner settings still use the
 legacy configuration. With `[]` or no list, the previous view is unchanged.
-With a non-empty list, the configured path is an empty, writable, ephemeral
-view except for the re-exposed writable working directory (whose writes persist)
-and its traversable path components. Symlinks to the configured mount path
-follow that view. The rule applies at every bwrap level and in direct `learn`;
-unsupported backends fail before agent launch.
+With a nonempty list, the generated bwrap plan uses writable ephemeral tmpfs
+at the configured paths and a host-persistent workdir bind. When at or beneath
+a mask, the workdir is re-exposed with traversable ancestors. Opted-in managed
+dashboard starts refuse if a generated runtime mount shadows the whole workdir.
+Symlinks to the configured mount path follow that view. This applies at all
+bwrap levels.
+Incompatible routes (including None, unmanaged dashboard commands, Nono, and
+Seatbelt) refuse before agent launch. Seatbelt support is tracked in #399.
 
 Missing, non-directory, symlink-containing, or essential mount paths (such as
 `/`, `/proc`, `/dev`, `/run`) fail before launch; descendants of `/run` are
-allowed when valid. A path that exists but is **not mounted at launch** warns
-and is still masked; the warning does not mean the physical volume is absent.
+allowed when valid. An existing path **not mounted at launch** is still in the
+plan; the direct CLI warns and the dashboard runner pane lists its status.
+This does not mean the physical volume is absent.
 Unsafe overlaps with required automatic binds fail before agent execution.
 The preflight also catches directly identifiable hidden launch executables and
 their shebang interpreters. It cannot infer every dependency from an agent's
@@ -226,14 +231,18 @@ hidden. Such errors can appear later in the launched tool rather than as an
 early LINCE refusal; they do not make the original files readable through the
 masked path.
 
-Configuration changes affect **new launches**; restart running agents to get
-the new view. Dashboard-started agents are not covered by this direct-launch
-feature until dashboard integration is implemented and verified.
+Policy is read per start; restart running agents to get the new view. In the
+dashboard, check the runner pane for the opt-in summary and the footer or
+**Alt+d → Agents** for refusals. Update the dashboard guard and runner together;
+the guard refuses opted-in starts with an older runner that lacks the matching
+launch protocol. See the [dashboard usage guide](../docs/documentation/dashboard/usage-guide.md#opt-in-mount-point-masking-linux-bwrap).
 
 This masks the configured path, not unconfigured aliases to its contents.
-Explicit binds, experimental bwrap overrides (which can re-expose paths), and
-mounts added by the host after launch are outside this guarantee. See the
-[Security Model](../docs/documentation/sandbox/security-model.md) for details.
+Explicit binds, experimental raw bwrap overrides, and later host mount
+propagation are outside this guarantee. With raw overrides the summary reports
+requested masks and a requested writable bind; it does not promise hiding or
+workdir persistence. See the [Security Model](../docs/documentation/sandbox/security-model.md)
+for details.
 
 ## Documentation
 

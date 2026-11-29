@@ -1,0 +1,154 @@
+#!/bin/sh
+""":"
+# The standalone bootstrap interpreter need not be on the Zellij host PATH.
+managed_python="$HOME/.local/share/lince/python/bin/python3"
+if [ -x "$managed_python" ]; then
+    exec "$managed_python" -ESB "$0" "$@"
+fi
+exec python3 -ESB "$0" "$@"
+":"""
+
+import argparse
+import os
+import selectors
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if sys.version_info < (3, 11):
+    sys.exit("lince-dashboard-guard requires Python 3.11+")
+
+# The installer places the exact parser alongside this script. In a checkout
+# use the sibling sandbox module directly (no second copy of the parser).
+here = Path(__file__).resolve().parent
+if here.name == "lince-dashboard" and (here.parent / "sandbox/mount_masking.py").is_file():
+    sys.path.insert(0, str(here.parent / "sandbox"))
+
+from mount_masking import (  # noqa: E402
+    DASHBOARD_HOST_HOME,
+    DASHBOARD_LAUNCH_PROTOCOL,
+    DashboardLaunchResult,
+    MountMaskError,
+    load_mount_mask_points,
+)
+
+_RUNNER_ROUTE = "agent-sandbox"
+_PROBE_TIMEOUT = 1.0
+# Keep in sync with launch.rs. The guard emits this only before starting argv.
+_INIT_FAILED_EXIT = 105
+
+
+def compatible_runner() -> str | None:
+    candidate = shutil.which("agent-sandbox")
+    if candidate is None:
+        return None
+    # Use one absolute spelling for both probe and execution. Do not let a
+    # subsequent wrapper /usr/bin/env pick a different runner from its PATH.
+    runner = os.path.abspath(candidate)
+    deadline = time.monotonic() + _PROBE_TIMEOUT
+    try:
+        with subprocess.Popen([runner, "--dashboard-launch-protocol"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True) as proc, \
+                selectors.DefaultSelector() as selector:
+            try:
+                # Bound output as well as elapsed time, including runners that
+                # never close stdout or close it but fail to exit.
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                reply = b""
+                while len(reply) < 3:
+                    if not selector.select(max(0, deadline - time.monotonic())):
+                        return None
+                    chunk = os.read(proc.stdout.fileno(), 3 - len(reply))
+                    if not chunk:
+                        version = DASHBOARD_LAUNCH_PROTOCOL.encode("ascii")
+                        if (reply in (version, version + b"\n")
+                                and proc.wait(timeout=max(0, deadline - time.monotonic())) == 0):
+                            return runner
+                        return None
+                    reply += chunk
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def launch(args: argparse.Namespace, argv: list[str]) -> int:
+    try:
+        home = Path.home()
+        result = DashboardLaunchResult(args.token, home)
+        result.begin()
+    except (OSError, ValueError, RuntimeError) as exc:
+        # An ordinal may not have been allocated. The pane must not be used
+        # for another execution after this error; the dashboard retires it.
+        print(f"lince-dashboard-guard: cannot initialize launch state: {exc}", file=sys.stderr)
+        return _INIT_FAILED_EXIT
+    try:
+        for path in (args.dashboard_dir, args.workdir):
+            if not path.is_absolute() or not path.is_dir():
+                raise ValueError(f"dashboard launch requires an absolute existing directory: {path}")
+        os.chdir(args.workdir)
+
+        index = args.runner_index
+        fallback_reason = "this dashboard launch route is unmanaged"
+        if args.route == _RUNNER_ROUTE:
+            fallback_reason = "the dashboard runner command has an incompatible shape"
+            if index is not None and index >= 0 and argv[index:index + 2] == ["agent-sandbox", "run"]:
+                fallback_reason = "agent-sandbox dashboard launch protocol 1 is unavailable"
+                if (runner := compatible_runner()) is not None:
+                    argv[index:index + 2] = [runner, "run", "--dashboard-launch-dir", str(args.dashboard_dir),
+                                             "--dashboard-launch-token", args.token]
+                    # Run the original wrappers, but require the runner to
+                    # verify it still sees the host HOME before policy intake.
+                    os.execvpe(argv[0], argv, {**os.environ, DASHBOARD_HOST_HOME: str(home)})
+                    raise AssertionError("exec returned")
+
+        if load_mount_mask_points(args.dashboard_dir, args.workdir):
+            raise MountMaskError(f"mask_mount_points requires a compatible bwrap launch: {fallback_reason}")
+        result.accept()
+        os.execvp(argv[0], argv)
+    except MountMaskError as exc:
+        return result.reject(str(exc), reason_kind="mount_policy")
+    except (OSError, ValueError, RuntimeError) as exc:
+        return result.reject(str(exc))
+    raise AssertionError("exec returned")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="lince-dashboard-guard")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_launch = sub.add_parser("launch", allow_abbrev=False)
+    p_launch.add_argument("--token", required=True)
+    p_launch.add_argument("--dashboard-dir", type=Path, required=True)
+    p_launch.add_argument("--workdir", type=Path, required=True)
+    p_launch.add_argument("--route", required=True)
+    p_launch.add_argument("--runner-index", type=int)
+    sub.add_parser("read").add_argument("token")
+
+    before = sys.argv[1:]
+    argv = []
+    if before[:1] == ["launch"] and "--" in before:
+        separator = before.index("--")
+        before, argv = before[:separator], before[separator + 1:]
+    args = parser.parse_args(before)
+    try:
+        if args.command == "read":
+            try:
+                print(DashboardLaunchResult(args.token).read())
+            except FileNotFoundError:
+                print("lince-dashboard-guard: launch result missing", file=sys.stderr)
+                return 3
+            return 0
+        if not argv or not argv[0]:
+            parser.error("launch requires a command after --")
+        return launch(args, argv)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"lince-dashboard-guard: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
